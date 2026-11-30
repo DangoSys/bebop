@@ -130,7 +130,7 @@ pub fn run(args: Args, simulation: &Simulation) -> Result<(), String> {
                 let mut profile_mark = started;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     while !thread.cpu().finished() && !cancelled.load(std::sync::atomic::Ordering::Acquire) {
-                        thread.step(256).map_err(|error| error.to_string())?;
+                        thread.step(1 << 16).map_err(|error| error.to_string())?;
                         if profile_mark.elapsed() >= std::time::Duration::from_secs(1) {
                             thread.cpu().write_instruction_profile();
                             profile_mark = std::time::Instant::now();

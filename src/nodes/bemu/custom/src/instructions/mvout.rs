@@ -34,6 +34,23 @@ impl Instruction for Mvout {
         let groups = cols.max(1) as usize;
         let geometry = crate::instructions::decode::DmaRows::decode(xs1, xs2, groups as u64);
 
+        let transfer_rows = depth * geometry.groups;
+        if geometry.groups > 1
+            && stride == 1
+            && !generic::trace::mtrace_enabled()
+            && ctx.memory.contiguous_ddr_rows(mem_addr, transfer_rows, true) == transfer_rows
+        {
+            let mut bytes = vec![0; transfer_rows as usize * 16];
+            for group in 0..groups {
+                let p = pbank_group(ctx, bank_id, group as u64);
+                let src = &ctx.banks[p][..depth as usize * 16];
+                for (dest, source) in bytes.chunks_exact_mut(groups * 16).zip(src.chunks_exact(16)) {
+                    dest[group * 16..group * 16 + 16].copy_from_slice(source);
+                }
+            }
+            ctx.memory.write_buffer(mem_addr, &bytes);
+            return 0;
+        }
         if geometry.groups > 1 {
             // depth is virtual-bank rows (same contract as mvin groups>1).
             for i in 0..depth as usize {

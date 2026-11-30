@@ -42,12 +42,9 @@ pub struct Port<'a> {
     pub peripheral: bool,
 }
 
-impl Bus for Port<'_> {
-    #[inline]
-    fn fetch(&mut self, address: u64, width: Width) -> Result<u64, BusError> {
-        if address >= DRAM_BASE {
-            return self.memory.read(address, width);
-        }
+impl Port<'_> {
+    #[inline(never)]
+    fn read_peripheral(&mut self, address: u64, width: Width) -> Result<u64, BusError> {
         self.peripheral = true;
         self.devices
             .lock()
@@ -55,31 +52,58 @@ impl Bus for Port<'_> {
             .read(address, width)
     }
 
-    #[inline]
-    fn read(&mut self, address: u64, width: Width) -> Result<u64, BusError> {
-        let value = self.fetch(address, width)?;
-        if address >= DRAM_BASE {
-            if let Some(cache) = self.cache {
-                cache.access(address, false);
-            }
-        }
-        Ok(value)
-    }
-
-    #[inline]
-    fn write(&mut self, address: u64, width: Width, value: u64) -> Result<(), BusError> {
-        if address >= DRAM_BASE {
-            self.memory.write(address, width, value)?;
-            if let Some(cache) = self.cache {
-                cache.access(address, true);
-            }
-            return Ok(());
-        }
+    #[inline(never)]
+    fn write_peripheral(&mut self, address: u64, width: Width, value: u64) -> Result<(), BusError> {
         self.peripheral = true;
         self.devices
             .lock()
             .expect("BEMU platform poisoned")
             .write(address, width, value)
+    }
+}
+
+impl Bus for Port<'_> {
+    fn direct_ram(&self) -> Option<(&Ddr, Option<&CpuCache>)> {
+        Some((self.memory, self.cache))
+    }
+    #[inline]
+    fn fetch_ram_word(&mut self, address: u64) -> Option<u32> {
+        if address < DRAM_BASE || address & 7 > 4 {
+            return None;
+        }
+        self.memory.read(address, Width::Word).ok().map(|word| word as u32)
+    }
+
+    #[inline(always)]
+    fn fetch(&mut self, address: u64, width: Width) -> Result<u64, BusError> {
+        if address < DRAM_BASE {
+            return self.read_peripheral(address, width);
+        }
+        self.memory.read(address, width)
+    }
+
+    #[inline(always)]
+    fn read(&mut self, address: u64, width: Width) -> Result<u64, BusError> {
+        if address < DRAM_BASE {
+            return self.read_peripheral(address, width);
+        }
+        let value = self.memory.read(address, width)?;
+        if let Some(cache) = self.cache {
+            cache.access(address, false);
+        }
+        Ok(value)
+    }
+
+    #[inline(always)]
+    fn write(&mut self, address: u64, width: Width, value: u64) -> Result<(), BusError> {
+        if address < DRAM_BASE {
+            return self.write_peripheral(address, width, value);
+        }
+        self.memory.write(address, width, value)?;
+        if let Some(cache) = self.cache {
+            cache.access(address, true);
+        }
+        Ok(())
     }
 
     fn peripheral(&mut self) -> bool {

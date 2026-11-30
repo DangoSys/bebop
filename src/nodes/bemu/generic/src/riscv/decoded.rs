@@ -4,9 +4,14 @@
 use super::bitmanip;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Op {
+pub(crate) enum Op {
     /// Executed from the instruction bits.
     Other,
+    Float,
+    FloatSignS,
+    FloatCompareS,
+    FloatLoad,
+    FloatStore,
     Lui,
     Auipc,
     Jal,
@@ -42,6 +47,8 @@ pub(super) enum Op {
     Srliw,
     Sraiw,
     Add,
+    Mul,
+    Mulw,
     Sub,
     Sll,
     Slt,
@@ -59,7 +66,7 @@ pub(super) enum Op {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Decoded {
+pub(crate) struct Decoded {
     /// The instruction as fetched.
     pub raw: u32,
     /// Its 4-byte form: itself, or what its compressed form stands for. Zero is no instruction.
@@ -92,6 +99,14 @@ impl Decoded {
         let (op, imm) = match insn & 0x7f {
             // An encoding the bit-manipulation extensions take is theirs.
             0x13 | 0x1b | 0x33 | 0x3b if top != 0 && bitmanip::execute(insn, 0, 0, 64).is_some() => other,
+            0x53 if top == 0x10 && funct <= 2 => (Op::FloatSignS, funct as i32),
+            0x53 if top == 0x50 && funct <= 2 => (Op::FloatCompareS, funct as i32),
+            0x43 | 0x47 | 0x4b | 0x4f | 0x53 => (Op::Float, 0),
+            0x07 => (Op::FloatLoad, immediate),
+            0x27 => {
+                let offset = ((insn >> 7) & 31) | ((insn >> 20) & 0xfe0);
+                (Op::FloatStore, (offset << 20) as i32 >> 20)
+            }
             0x37 => (Op::Lui, upper),
             0x17 => (Op::Auipc, upper),
             0x6f => {
@@ -156,6 +171,7 @@ impl Decoded {
             },
             0x33 => match (top, funct) {
                 (0, 0) => (Op::Add, 0),
+                (1, 0) => (Op::Mul, 0),
                 (0x20, 0) => (Op::Sub, 0),
                 (0, 1) => (Op::Sll, 0),
                 (0, 2) => (Op::Slt, 0),
@@ -169,6 +185,7 @@ impl Decoded {
             },
             0x3b => match (top, funct) {
                 (0, 0) => (Op::Addw, 0),
+                (1, 0) => (Op::Mulw, 0),
                 (0x20, 0) => (Op::Subw, 0),
                 (0, 1) => (Op::Sllw, 0),
                 (0, 5) => (Op::Srlw, 0),
@@ -181,7 +198,14 @@ impl Decoded {
             raw,
             insn,
             op,
-            rd: ((insn >> 7) & 31) as u8,
+            // Branches and stores have no integer destination; the FPU writes its own destination.
+            rd: if matches!(insn & 0x7f, 0x63 | 0x23)
+                || matches!(op, Op::Float | Op::FloatSignS | Op::FloatLoad | Op::FloatStore)
+            {
+                0
+            } else {
+                ((insn >> 7) & 31) as u8
+            },
             rs1: ((insn >> 15) & 31) as u8,
             rs2: ((insn >> 20) & 31) as u8,
             imm,

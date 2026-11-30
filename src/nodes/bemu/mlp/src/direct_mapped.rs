@@ -34,6 +34,17 @@ impl CacheTiming for DirectMapped {
         self.miss_cycles
     }
 
+    fn miss_bound(&self) -> Option<u64> {
+        Some(self.miss_cycles)
+    }
+    fn access_cost(&self, address: u64) -> Option<u64> {
+        let line = address >> 6;
+        Some(if self.lines[line as usize & (self.lines.len() - 1)] == line {
+            0
+        } else {
+            self.miss_cycles
+        })
+    }
     fn invalidate(&mut self) {
         self.lines.fill(u64::MAX);
     }

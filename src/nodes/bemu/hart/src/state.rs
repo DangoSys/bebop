@@ -50,7 +50,12 @@ impl HartState {
         banks.moves = moves;
     }
 
-    pub fn new(design: &HLink, params: &generic::configs::CoreParams, dma: generic::timing::DmaLayout) -> Arc<Self> {
+    pub fn new(
+        design: &HLink,
+        params: &generic::configs::CoreParams,
+        dma: generic::timing::DmaLayout,
+        banktrace: bool,
+    ) -> Arc<Self> {
         assert_eq!(
             dma.channel_by_source.len(),
             params.threads.len() + 1,
@@ -71,7 +76,7 @@ impl HartState {
         let banks = shared::State {
             bank_entries: params.shared_bank_entries,
             storage: (0..params.shared_physical_bank_count)
-                .map(|_| PrivateBank::new(params.shared_bank_size, false))
+                .map(|_| PrivateBank::new(params.shared_bank_size, banktrace))
                 .collect(),
             cfgs: vec![BankConfig::default(); endpoints.len() * params.virtual_bank_count],
             map: BankMap {
@@ -91,7 +96,7 @@ impl HartState {
                 memory: Arc::clone(&design.memory),
                 transfers: Mutex::new(HartTime::new(Arc::clone(&design.timing), dma)),
                 thread_memory: OnceLock::new(),
-                tasks: Tasks::new(&params.threads, Arc::clone(&design.clint)),
+                tasks: Tasks::new(params.hart_id, &params.threads, Arc::clone(&design.clint)),
             }),
             cache: Arc::new(CpuCache::new(params.data_cache_lines)),
             service: design.service.lock().expect("Device service poisoned").clone(),

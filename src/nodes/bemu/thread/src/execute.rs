@@ -9,10 +9,7 @@ use generic::{
     tasks::{Event, Record},
     trace::{with_trace_ptr, TraceConfig, TraceState},
 };
-use std::{
-    path::Path,
-    sync::{Arc, Mutex},
-};
+use std::path::Path;
 
 struct PrivateState {
     banks: Vec<generic::banks::PrivateBank>,
@@ -23,7 +20,7 @@ struct PrivateState {
 /// The Ball accelerator of a hardware thread: its banks, its Balls and the RVV operator engine
 /// of its GP domain. It executes without its time, which the thread's timer keeps.
 pub struct Accelerator {
-    private: Arc<Mutex<PrivateState>>,
+    private: PrivateState,
     pub(crate) operator: Option<operators::Engine>,
     pub(crate) execution_id: usize,
     pub(crate) writes: generic::banks::BankWrites,
@@ -38,7 +35,7 @@ pub struct Accelerator {
 
 impl Accelerator {
     pub(crate) fn finish_bank_frees(&mut self) {
-        let mut private = self.private.lock().expect("private banks poisoned");
+        let private = &mut self.private;
         for bank_id in self.deferred_bank_frees.drain(..) {
             private.bank_map.delete_vbank(bank_id);
             private.bank_cfgs[bank_id as usize] = BankConfig::default();
@@ -53,13 +50,13 @@ impl Accelerator {
         balls: BallBus,
     ) -> Result<Self, String> {
         let btrace = trace_config.btrace;
-        let private = Arc::new(Mutex::new(PrivateState {
+        let private = PrivateState {
             banks: (0..bank_num())
                 .map(|_| generic::banks::PrivateBank::new(bank_size(), btrace))
                 .collect(),
             bank_cfgs: vec![BankConfig::default(); virtual_bank_num()],
             bank_map: BankMap::new(bank_num()),
-        }));
+        };
         Ok(Self {
             private,
             operator: generic::configs::gpdomain().map(|config| {
@@ -117,14 +114,12 @@ pub(crate) fn execute(
     assert!(funct7 != 1, "Thread programs cannot issue inter-thread barriers");
     let tasks = &memory.owner.tasks;
     let profile_started = state.profile.begin_npu();
-    let mut private = state.private.lock().expect("private banks poisoned");
-    let PrivateState {
-        banks,
-        bank_cfgs,
-        bank_map,
-        ..
-    } = &mut *private;
     let Accelerator {
+        private: PrivateState {
+            banks,
+            bank_cfgs,
+            bank_map,
+        },
         operator,
         execution_id,
         writes,
@@ -250,7 +245,6 @@ pub(crate) fn execute(
             })
         };
     }
-    drop(private);
     state.finish_bank_frees();
     // The host time of the instruction excludes its wait for the timing unit.
     state
@@ -284,7 +278,7 @@ fn preflight(
             "strided DMA cannot access shared banks"
         );
         {
-            let private = state.private.lock().expect("private banks poisoned");
+            let private = &state.private;
             let cfg = &private.bank_cfgs[g.bank as usize];
             assert!(
                 cfg.allocated && g.group < cfg.cols,
@@ -300,14 +294,10 @@ fn preflight(
                 "strided DMA exceeds bank"
             );
         }
-        for i in 0..(g.rows >> g.block_log2) {
-            memory.check_range(
-                g.address + i * g.memory_stride,
-                g.bytes << g.block_log2,
-                if write { Access::Store } else { Access::Load },
-            )?;
-        }
-        return Ok(());
+        return memory.check_strided(
+            g.address, g.rows >> g.block_log2, g.memory_stride, g.bytes << g.block_log2,
+            if write { Access::Store } else { Access::Load },
+        );
     }
     if !matches!(funct, 16 | 33 | 34) {
         return Ok(());
@@ -318,7 +308,7 @@ fn preflight(
         "DDR DMA cannot access shared banks"
     );
     let (groups, bank_rows) = {
-        let private = state.private.lock().expect("private banks poisoned");
+        let private = &state.private;
         let cfg = &private.bank_cfgs[bank as usize];
         assert!(cfg.allocated, "DMA bank not allocated");
         let group = if funct == 34 {

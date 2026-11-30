@@ -97,11 +97,6 @@ impl Accelerator {
         balls: BallBus,
     ) -> Result<Self, String> {
         let btrace = trace_config.btrace;
-        if btrace {
-            for bank in &mut hart.banks.lock().expect("shared banks poisoned").storage {
-                bank.enable_hash();
-            }
-        }
         let private = Arc::new(Mutex::new(PrivateState {
             banks: (0..bank_num())
                 .map(|_| generic::banks::PrivateBank::new(bank_size(), btrace))
@@ -469,14 +464,10 @@ fn preflight(
                 "strided DMA exceeds bank"
             );
         }
-        for i in 0..(g.rows >> g.block_log2) {
-            memory.check_range(
-                g.address + i * g.memory_stride,
-                g.bytes << g.block_log2,
-                if write { Access::Store } else { Access::Load },
-            )?;
-        }
-        return Ok(());
+        return memory.check_strided(
+            g.address, g.rows >> g.block_log2, g.memory_stride, g.bytes << g.block_log2,
+            if write { Access::Store } else { Access::Load },
+        );
     }
     if !matches!(funct, 16 | 33 | 34) {
         return Ok(());

@@ -4,6 +4,13 @@ use generic::{
 };
 use std::sync::atomic::Ordering;
 
+#[derive(Clone, Copy)]
+enum Head {
+    Unknown,
+    Local,
+    Shared(u64),
+}
+
 /// The timing unit of a hart, on a host thread of its own: it models the time of the hart's
 /// threads and of the memory path they share. The threads execute ahead of their time and
 /// report what they execute in records; the unit replays each thread's records into its
@@ -19,7 +26,10 @@ use std::sync::atomic::Ordering;
 pub(crate) fn run(link: &TLink, mut timers: Vec<Box<dyn ThreadTimer>>) {
     let tasks = &link.tasks;
     // The threads whose task is stalled on a DMA page fault.
-    let mut stalled = vec![false; timers.len()];
+    let mut stalled = vec![None; timers.len()];
+    // Only this unit removes a queue head or changes its timer. Its acceptance
+    // cycle stays valid while other threads are selected.
+    let mut heads = vec![Head::Unknown; timers.len()];
     loop {
         // What the choice below depends on is sampled before it: a change after this ends
         // the wait. The owner's clock comes before the state of its threads, which then
@@ -35,7 +45,7 @@ pub(crate) fn run(link: &TLink, mut timers: Vec<Box<dyn ThreadTimer>>) {
         let mut unresolved = None;
         for (index, context) in tasks.contexts.iter().enumerate() {
             let cancelled = context.cancelled.load(Ordering::Acquire);
-            if stalled[index] {
+            if stalled[index].is_some() {
                 if context.resolved() {
                     local = Some(index);
                     break;
@@ -43,18 +53,25 @@ pub(crate) fn run(link: &TLink, mut timers: Vec<Box<dyn ThreadTimer>>) {
                 unresolved.get_or_insert(index);
                 continue;
             }
-            let records = context.records.lock().unwrap();
-            let Some(record) = records.queue.front() else {
-                if !cancelled {
-                    bound = bound.min((context.progress.load(Ordering::Acquire), index));
+            if matches!(heads[index], Head::Unknown) {
+                if !context.has_records.load(Ordering::Acquire) {
+                    if !cancelled {
+                        bound = bound.min((context.progress.load(Ordering::Acquire), index));
+                    }
+                    continue;
                 }
-                continue;
-            };
-            let accepted = timers[index].accepted(record);
-            drop(records);
-            let Some(cycle) = accepted.filter(|_| !cancelled) else {
-                local = Some(index);
-                break;
+                let records = context.records.lock().unwrap();
+                heads[index] = match timers[index].accepted(&records.queue.front().unwrap().0) {
+                    Some(cycle) => Head::Shared(cycle),
+                    None => Head::Local,
+                };
+            }
+            let cycle = match heads[index] {
+                Head::Shared(cycle) if !cancelled => cycle,
+                _ => {
+                    local = Some(index);
+                    break;
+                }
             };
             // The owner CPU follows its threads to the acceptance they wait at.
             if context.progress.load(Ordering::Acquire) != cycle {
@@ -82,7 +99,7 @@ pub(crate) fn run(link: &TLink, mut timers: Vec<Box<dyn ThreadTimer>>) {
                     tasks.completion.sleep(events);
                     continue;
                 } else {
-                    let running = link.clint.wait_shared(|| {
+                    let running = link.clint.wait_timer(link.hart_id, || {
                         tasks.completion.events.load(Ordering::SeqCst) != events
                             || link.clint.shared_time(link.hart_id) != owner
                     });
@@ -95,18 +112,20 @@ pub(crate) fn run(link: &TLink, mut timers: Vec<Box<dyn ThreadTimer>>) {
         };
         let context = &tasks.contexts[index];
         let timer = &mut timers[index];
-        if stalled[index] {
+        if let Some(synchronous) = stalled[index].take() {
             if let Some(cycle) = context.resume() {
                 timer.resume(cycle);
             }
-            stalled[index] = false;
             context.block_shared(false);
             let (cycle, complete) = timer.cycles();
             context.advance(cycle, complete);
-            context.replied((cycle, 0));
+            if synchronous {
+                context.replied((cycle, 0));
+            }
             continue;
         }
-        let record = context.records.lock().unwrap().queue.pop_front().unwrap();
+        let (record, synchronous) = context.pop_record();
+        heads[index] = Head::Unknown;
         let reply = timer.replay(link, &record);
         let (cycle, complete) = timer.cycles();
         match record.event {
@@ -114,12 +133,14 @@ pub(crate) fn run(link: &TLink, mut timers: Vec<Box<dyn ThreadTimer>>) {
             Event::Fault(trap) => {
                 context.advance(cycle, complete);
                 context.stall(trap);
-                stalled[index] = true;
+                stalled[index] = Some(synchronous);
                 continue;
             }
             Event::End { value } => context.finish(cycle, value),
             _ => context.advance(cycle, complete),
         }
-        context.replied(reply);
+        if synchronous {
+            context.replied(reply);
+        }
     }
 }

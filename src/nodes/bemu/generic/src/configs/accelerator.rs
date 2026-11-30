@@ -11,7 +11,7 @@ pub fn configure(endpoint: Endpoint) {
 pub fn configure_thread(index: usize) {
     configure(Endpoint::Thread(index));
 }
-pub fn with_accelerator<R>(f: impl FnOnce(&AcceleratorParams) -> R) -> R {
+pub fn with_accelerator<R>(f: impl FnOnce(&'static AcceleratorParams) -> R) -> R {
     ACTIVE.with(|slot| {
         f(slot
             .get()

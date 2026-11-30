@@ -2,7 +2,6 @@
 """Run a design's BEMU model using the shared Buckyball log directory convention."""
 
 import argparse
-from datetime import datetime
 from pathlib import Path
 import subprocess
 import sys
@@ -25,13 +24,10 @@ def main():
             str(args.buckyball),
             args.design,
             "bemu",
-            datetime.now().strftime("%Y%m%d-%H%M%S-%f"),
-            "bemu",
             elf.name,
             selection=args.selection,
         )
     )
-    log.mkdir(parents=True)
     executable = bebop_bin_path(
         str(args.buckyball), args.design, "bemu", selection=args.selection
     )

@@ -165,8 +165,6 @@ pub struct P2eArgs {
     pub log_dir: PathBuf,
     #[arg(long, default_value = "0.A", value_name = "LOCATION")]
     pub fpga_location: String,
-    #[arg(long, help = "Use multi-FPGA hw_server connection without a location selector")]
-    pub multi_fpga: bool,
     #[arg(long, help = "Enable waveform dump")]
     pub wave: bool,
     #[arg(long, help = "Start waveform dump from this cycle")]

@@ -1,17 +1,12 @@
-use crate::riscv::{
-    bus::{Bus, Width},
-    csr::FS,
-    mmu::Mmu,
-    registers::Registers,
-    Access, Trap,
-};
+use crate::operators::float::{compare32, from_integer};
+use crate::riscv::{csr::FS, registers::Registers, Trap};
 use rustc_apfloat::{
     ieee::{Double, Half, Single},
     Float, FloatConvert, Round, Status, StatusAnd,
 };
 
-impl Registers {
-    fn single_bits(&self, index: usize) -> u64 {
+impl<const ENTRIES: usize> Registers<ENTRIES> {
+    pub(super) fn single_bits(&self, index: usize) -> u64 {
         let bits = self.f[index];
         if bits >> 32 == u32::MAX as u64 {
             bits as u32 as u64
@@ -39,7 +34,7 @@ impl Registers {
         }
     }
 
-    pub fn execute_float(&mut self, bus: &mut impl Bus, mmu: &Mmu, insn: u32) -> Result<(), Trap> {
+    pub fn execute_float(&mut self, insn: u32) -> Result<(), Trap> {
         let opcode = insn & 0x7f;
         let rd = ((insn >> 7) & 31) as usize;
         let rs1 = ((insn >> 15) & 31) as usize;
@@ -48,29 +43,26 @@ impl Registers {
         let funct = (insn >> 12) & 7;
         let op = insn >> 25;
         let illegal = Trap::illegal(insn);
-        if opcode == 0x07 {
-            let address = self.x[rs1].wrapping_add(((insn as i32) >> 20) as u64);
-            self.f[rd] = match funct {
-                1 if self.half_precision => {
-                    self.load(bus, mmu, address, Width::Half, Access::Load)? | 0xffffffffffff0000
+        if self.csrs.fcsr & 1 != 0 && (funct == 0 || funct == 7 && self.csrs.fcsr >> 5 == 0) {
+            let operation = if opcode == 0x53 && matches!(op, 0 | 4 | 8 | 12) {
+                Some(op)
+            } else if opcode != 0x53 && op & 3 == 0 {
+                Some(opcode)
+            } else {
+                None
+            };
+            if let Some(operation) = operation {
+                if let Some(bits) = crate::operators::float::normal_result(
+                    self.single_bits(rs1),
+                    self.single_bits(rs2),
+                    self.single_bits(rs3),
+                    operation,
+                ) {
+                    self.f[rd] = 0xffffffff00000000 | bits;
+                    self.csrs.status |= FS;
+                    return Ok(());
                 }
-                2 => self.load(bus, mmu, address, Width::Word, Access::Load)? | 0xffffffff00000000,
-                3 => self.load(bus, mmu, address, Width::Double, Access::Load)?,
-                _ => return Err(illegal),
-            };
-            self.csrs.status |= FS;
-            return Ok(());
-        }
-        if opcode == 0x27 {
-            let offset = (((insn >> 7) & 31) | ((insn >> 20) & 0xfe0)) as i32;
-            let address = self.x[rs1].wrapping_add(((offset << 20) >> 20) as u64);
-            let width = match funct {
-                1 if self.half_precision => Width::Half,
-                2 => Width::Word,
-                3 => Width::Double,
-                _ => return Err(illegal),
-            };
-            return self.store(bus, mmu, address, width, self.f[rs2]);
+            }
         }
         // Half precision, as far as a hart that feeds FP16 data to an accelerator has it: moves
         // and the conversions with single and double precision.
@@ -79,14 +71,27 @@ impl Registers {
                 return Err(illegal);
             }
             // A value that is not boxed reads as the canonical NaN.
-            let half = if self.f[rs1] >> 16 == 0xffff_ffff_ffff {
-                Half::from_bits((self.f[rs1] & 0xffff).into())
+            let half_bits = if self.f[rs1] >> 16 == 0xffff_ffff_ffff {
+                self.f[rs1] as u16
             } else {
-                Half::from_bits(0x7e00)
+                0x7e00
             };
             let status = match (op, rs2, funct) {
                 (0x20, 2, _) => {
-                    let converted: StatusAnd<Single> = half.convert_r(self.rounding(insn)?, &mut false);
+                    let rm = self.rounding(insn)?;
+                    let exponent = (half_bits >> 10) & 31;
+                    if (1..31).contains(&exponent) || half_bits & 0x7fff == 0 {
+                        let sign = u32::from(half_bits & 0x8000) << 16;
+                        let magnitude = if exponent == 0 {
+                            0
+                        } else {
+                            (u32::from(half_bits & 0x7fff) << 13) + (112 << 23)
+                        };
+                        self.f[rd] = 0xffffffff00000000 | u64::from(sign | magnitude);
+                        self.csrs.status |= FS;
+                        return Ok(());
+                    }
+                    let converted: StatusAnd<Single> = Half::from_bits(half_bits.into()).convert_r(rm, &mut false);
                     let bits = if converted.value.is_nan() {
                         0x7fc00000
                     } else {
@@ -96,7 +101,8 @@ impl Registers {
                     converted.status
                 }
                 (0x21, 2, _) => {
-                    let converted: StatusAnd<Double> = half.convert_r(self.rounding(insn)?, &mut false);
+                    let converted: StatusAnd<Double> =
+                        Half::from_bits(half_bits.into()).convert_r(self.rounding(insn)?, &mut false);
                     self.f[rd] = if converted.value.is_nan() {
                         0x7ff8000000000000
                     } else {
@@ -105,7 +111,24 @@ impl Registers {
                     converted.status
                 }
                 (0x22, 0, _) => {
-                    let converted: StatusAnd<Half> = self.single(rs1).convert_r(self.rounding(insn)?, &mut false);
+                    let rm = self.rounding(insn)?;
+                    let bits = self.single_bits(rs1) as u32;
+                    let magnitude = bits & 0x7fffffff;
+                    if magnitude == 0
+                        || (rm == Round::NearestTiesToEven && (0x38800000..0x477ff000).contains(&magnitude))
+                    {
+                        let sign = (bits >> 16) as u16 & 0x8000;
+                        let rounded = if magnitude == 0 {
+                            0
+                        } else {
+                            ((magnitude - (112 << 23) + 0xfff + ((magnitude >> 13) & 1)) >> 13) as u16
+                        };
+                        self.f[rd] = 0xffffffffffff0000 | u64::from(sign | rounded);
+                        self.csrs.fcsr |= u8::from(magnitude & 0x1fff != 0);
+                        self.csrs.status |= FS;
+                        return Ok(());
+                    }
+                    let converted: StatusAnd<Half> = self.single(rs1).convert_r(rm, &mut false);
                     let bits = if converted.value.is_nan() {
                         0x7e00
                     } else {
@@ -143,7 +166,6 @@ impl Registers {
             return Ok(());
         }
         let a = || self.single(rs1);
-        let b = || self.single(rs2);
         let da = || Double::from_bits(self.f[rs1].into());
         let db = || Double::from_bits(self.f[rs2].into());
         let mut integer = false;
@@ -153,10 +175,7 @@ impl Registers {
             let rm = self.rounding(insn)?;
             match (insn >> 25) & 3 {
                 0 => {
-                    let factor = if opcode == 0x4b || opcode == 0x4f { -a() } else { a() };
-                    let c = self.single(rs3);
-                    let c = if opcode == 0x47 || opcode == 0x4f { -c } else { c };
-                    result = factor.mul_add_r(b(), c, rm).map(|v| v.to_bits() as u64);
+                    result = fused32(self.single_bits(rs1), self.single_bits(rs2), self.single_bits(rs3), opcode, rm);
                     single = true;
                 }
                 1 => {
@@ -176,17 +195,7 @@ impl Registers {
                 0x01 | 0x05 | 0x09 | 0x0d => binary64(self.f[rs1], self.f[rs2], 0, op & !1, self.rounding(insn)?),
                 0x2c if rs2 == 0 => sqrt(a().to_bits() as u64, true, self.rounding(insn)?),
                 0x2d if rs2 == 0 => sqrt(da().to_bits() as u64, false, self.rounding(insn)?),
-                0x10 => {
-                    let a = self.single_bits(rs1);
-                    let b = self.single_bits(rs2);
-                    let sign = match funct {
-                        0 => b,
-                        1 => !b,
-                        2 => a ^ b,
-                        _ => return Err(illegal),
-                    };
-                    Status::OK.and((a & 0x7fffffff) | (sign & 0x80000000))
-                }
+                0x10 if funct <= 2 => Status::OK.and(sign32(self.single_bits(rs1), self.single_bits(rs2), funct)),
                 0x11 => {
                     let a = self.f[rs1];
                     let b = self.f[rs2];
@@ -198,25 +207,7 @@ impl Registers {
                     };
                     Status::OK.and((a & 0x7fffffffffffffff) | (sign & 0x8000000000000000))
                 }
-                0x14 if funct <= 1 => {
-                    let a = a();
-                    let b = b();
-                    let status = if a.is_signaling() || b.is_signaling() {
-                        Status::INVALID_OP
-                    } else {
-                        Status::OK
-                    };
-                    let value = if a.is_nan() {
-                        b
-                    } else if b.is_nan() {
-                        a
-                    } else if funct == 0 {
-                        a.minimum(b)
-                    } else {
-                        a.maximum(b)
-                    };
-                    status.and(value.to_bits() as u64)
-                }
+                0x14 if funct <= 1 => crate::operators::float::minmax32(self.single_bits(rs1) as u32, self.single_bits(rs2) as u32, funct == 1),
                 0x15 if funct <= 1 => {
                     let da = da();
                     let db = db();
@@ -239,17 +230,8 @@ impl Registers {
                 0x20 if rs2 == 1 => convert_format(self.f[rs1], true, self.rounding(insn)?),
                 0x21 if rs2 == 0 => convert_format(self.single_bits(rs1), false, self.rounding(insn)?),
                 0x50 if funct <= 2 => {
-                    let a = a();
-                    let b = b();
                     integer = true;
-                    let invalid = a.is_signaling() || b.is_signaling() || (funct != 2 && (a.is_nan() || b.is_nan()));
-                    let value = match funct {
-                        0 => a <= b,
-                        1 => a < b,
-                        2 => a == b,
-                        _ => unreachable!(),
-                    };
-                    (if invalid { Status::INVALID_OP } else { Status::OK }).and(u64::from(value))
+                    compare32(self.single_bits(rs1) as u32, self.single_bits(rs2) as u32, funct)
                 }
                 0x51 if funct <= 2 => {
                     let da = da();
@@ -266,22 +248,15 @@ impl Registers {
                     (if invalid { Status::INVALID_OP } else { Status::OK }).and(u64::from(value))
                 }
                 0x60 if rs2 <= 3 => {
-                    let a = a();
                     integer = true;
-                    let rm = self.rounding(insn)?;
                     let width = if rs2 < 2 { 32 } else { 64 };
-                    let mut converted = if rs2 & 1 == 0 {
-                        a.to_i128_r(width, rm, &mut false).map(|v| v as u64)
-                    } else {
-                        a.to_u128_r(width, rm, &mut false).map(|v| v as u64)
-                    };
-                    if converted.status.contains(Status::INVALID_OP) {
-                        converted.value = integer_limit(width, rs2 & 1 == 0, a.is_negative() && !a.is_nan());
-                    }
-                    if width == 32 {
-                        converted.value = converted.value as i32 as u64;
-                    }
-                    converted
+                    crate::operators::float::single_to_int(
+                        self.single_bits(rs1) as u32,
+                        width,
+                        rs2 & 1 == 0,
+                        self.rounding(insn)?,
+                    )
+                    .map(|value| if width == 32 { value as i32 as u64 } else { value })
                 }
                 0x61 if rs2 <= 3 => {
                     let da = da();
@@ -349,6 +324,17 @@ impl Registers {
     }
 }
 
+#[inline(always)]
+pub(super) fn sign32(a: u64, b: u64, funct: u32) -> u64 {
+    let sign = match funct {
+        0 => b,
+        1 => !b,
+        2 => a ^ b,
+        _ => unreachable!(),
+    };
+    (a & 0x7fffffff) | (sign & 0x80000000)
+}
+
 fn integer_limit(width: usize, signed: bool, negative: bool) -> u64 {
     match (signed, negative) {
         (true, true) => (-(1i128 << (width - 1))) as u64,
@@ -359,38 +345,7 @@ fn integer_limit(width: usize, signed: bool, negative: bool) -> u64 {
 }
 
 #[inline]
-fn from_integer(bits: u64, kind: usize, single: bool, round: Round) -> StatusAnd<u64> {
-    let bits = match kind {
-        0 => bits as i32 as i64 as u64,
-        1 => bits as u32 as u64,
-        2 | 3 => bits,
-        _ => unreachable!(),
-    };
-    let signed = kind & 1 == 0;
-    let magnitude = if signed { (bits as i64).unsigned_abs() } else { bits };
-    let precision = if single { 24 } else { 53 };
-    let inexact = magnitude != 0 && 64 - magnitude.leading_zeros() - magnitude.trailing_zeros() > precision;
-    // An integer fits exactly when its nonzero bits fit the significand.
-    // All 64-bit integers are in range for both floating-point formats.
-    if !inexact || round == Round::NearestTiesToEven {
-        let value = match (single, signed) {
-            (true, true) => (bits as i64 as f32).to_bits() as u64,
-            (true, false) => (bits as f32).to_bits() as u64,
-            (false, true) => (bits as i64 as f64).to_bits(),
-            (false, false) => (bits as f64).to_bits(),
-        };
-        return (if inexact { Status::INEXACT } else { Status::OK }).and(value);
-    }
-    match (single, signed) {
-        (true, true) => Single::from_i128_r(bits as i64 as i128, round).map(|v| v.to_bits() as u64),
-        (true, false) => Single::from_u128_r(bits as u128, round).map(|v| v.to_bits() as u64),
-        (false, true) => Double::from_i128_r(bits as i64 as i128, round).map(|v| v.to_bits() as u64),
-        (false, false) => Double::from_u128_r(bits as u128, round).map(|v| v.to_bits() as u64),
-    }
-}
-
-#[inline]
-fn convert_format(bits: u64, single: bool, round: Round) -> StatusAnd<u64> {
+pub(crate) fn convert_format(bits: u64, single: bool, round: Round) -> StatusAnd<u64> {
     if single {
         let value = f64::from_bits(bits);
         if value.is_finite() && round == Round::NearestTiesToEven {
@@ -512,11 +467,24 @@ fn sqrt(bits: u64, single: bool, round: Round) -> StatusAnd<u64> {
     (if remainder == 0 { Status::OK } else { Status::INEXACT }).and(value)
 }
 
+pub(crate) fn fused32(a: u64, b: u64, c: u64, op: u32, rm: Round) -> StatusAnd<u64> {
+    if rm == Round::NearestTiesToEven {
+        if let Some(result) = crate::operators::float::single(a, b, c, op) {
+            return result;
+        }
+    }
+    let a = Single::from_bits(a.into());
+    let c = Single::from_bits(c.into());
+    let factor = if op & 8 != 0 { -a } else { a };
+    let addend = if op & 4 != 0 { -c } else { c };
+    factor.mul_add_r(Single::from_bits(b.into()), addend, rm).map(|value| value.to_bits() as u64)
+}
+
 // f64 represents f32 products exactly and has enough precision to round f32
 // sums and quotients. A discarded additive tail still sets INEXACT; division
 // is exact precisely when the rounded quotient times the divisor is the input.
 #[inline]
-fn binary32(a_bits: u64, b_bits: u64, op: u32, round: Round) -> StatusAnd<u64> {
+pub(crate) fn binary32(a_bits: u64, b_bits: u64, op: u32, round: Round) -> StatusAnd<u64> {
     if round == Round::NearestTiesToEven
         && a_bits & 0x7f800000 != 0x7f800000
         && b_bits & 0x7f800000 != 0x7f800000
@@ -561,93 +529,68 @@ fn binary32(a_bits: u64, b_bits: u64, op: u32, round: Round) -> StatusAnd<u64> {
 }
 
 #[inline]
-fn binary64(a_bits: u64, b_bits: u64, c_bits: u64, op: u32, rm: Round) -> StatusAnd<u64> {
-    // These exponent bounds keep products and rounding residuals normal.
-    let bounded = |x: u64| x & 0x7fffffffffffffff == 0 || (767..=1279).contains(&((x >> 52) & 2047));
-    let sig = |x: u64| ((x & 0x000fffffffffffff) | (1 << 52)) as u128;
-    let inexact = |x: u128| x != 0 && 128 - x.leading_zeros() - x.trailing_zeros() > 53;
-    let software = || {
-        let a = Double::from_bits(a_bits.into());
-        let b = Double::from_bits(b_bits.into());
-        let c = Double::from_bits(c_bits.into());
-        match op {
-            0 => a.add_r(b, rm),
-            4 => a.sub_r(b, rm),
-            8 => a.mul_r(b, rm),
-            12 => a.div_r(b, rm),
-            16 => a.mul_add_r(b, c, rm),
-            _ => unreachable!(),
-        }
-        .map(|x| x.to_bits() as u64)
-    };
-
-    if rm != Round::NearestTiesToEven
-        || !bounded(a_bits)
-        || !bounded(b_bits)
-        || (op == 16 && !bounded(c_bits))
-        || (op == 12 && b_bits & 0x7fffffffffffffff == 0)
-    {
-        return software();
+pub(crate) fn binary64(a_bits: u64, b_bits: u64, c_bits: u64, op: u32, rm: Round) -> StatusAnd<u64> {
+    if let Some(result) = crate::operators::float::fast_double(a_bits, b_bits, c_bits, op, rm) {
+        return result;
     }
-    let a = f64::from_bits(a_bits);
-    let b = f64::from_bits(b_bits);
-    let c = f64::from_bits(c_bits);
-    let value = match op {
-        0 => a + b,
-        4 => a - b,
-        8 => a * b,
-        12 => a / b,
-        16 => a.mul_add(b, c),
+    let a = Double::from_bits(a_bits.into());
+    let b = Double::from_bits(b_bits.into());
+    let c = Double::from_bits(c_bits.into());
+    match op {
+        0 => a.add_r(b, rm),
+        4 => a.sub_r(b, rm),
+        8 => a.mul_r(b, rm),
+        12 => a.div_r(b, rm),
+        16 => a.mul_add_r(b, c, rm),
         _ => unreachable!(),
-    };
-    let nx = match op {
-        0 | 4 => {
-            let rhs = if op == 4 { -b } else { b };
-            let z = value - a;
-            (a - (value - z)) + (rhs - z) != 0.0
-        }
-        8 => a != 0.0 && b != 0.0 && inexact(sig(a_bits) * sig(b_bits)),
-        12 => value.mul_add(b, -a) != 0.0,
-        16 => {
-            if a == 0.0 || b == 0.0 {
-                false
-            } else if c == 0.0 {
-                inexact(sig(a_bits) * sig(b_bits))
-            } else {
-                let exponent = |x: u64| ((x >> 52) & 2047) as i32 - 1023;
-                let shift = exponent(c_bits) - exponent(a_bits) - exponent(b_bits) + 52;
-                // Leave room for the sign and the carry of the exact i128 sum.
-                if !(-20..=73).contains(&shift) {
-                    return software();
-                }
-                let mut product = sig(a_bits) * sig(b_bits);
-                let mut addend = sig(c_bits);
-                if shift >= 0 {
-                    addend <<= shift;
-                } else {
-                    product <<= -shift;
-                }
-                let product = if (a_bits ^ b_bits) >> 63 != 0 {
-                    -(product as i128)
-                } else {
-                    product as i128
-                };
-                let addend = if c_bits >> 63 != 0 {
-                    -(addend as i128)
-                } else {
-                    addend as i128
-                };
-                inexact((product + addend).unsigned_abs())
-            }
-        }
-        _ => unreachable!(),
-    };
-    (if nx { Status::INEXACT } else { Status::OK }).and(value.to_bits())
+    }
+    .map(|x| x.to_bits() as u64)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn half_conversions_match_apfloat_at_every_rounding_boundary() {
+        let mut cpu = Registers::new(0, 0);
+        cpu.half_precision = true;
+        let widen = (0x20 << 25) | (2 << 20) | (1 << 15) | (2 << 7) | 0x53;
+        let narrow = (0x22 << 25) | (1 << 15) | (2 << 7) | 0x53;
+        for bits in 0..=u16::MAX {
+            let half = Half::from_bits(u128::from(bits));
+            let value: StatusAnd<Single> = half.convert_r(Round::NearestTiesToEven, &mut false);
+            cpu.csrs.fcsr = 0;
+            cpu.f[1] = 0xffffffffffff0000 | u64::from(bits);
+            cpu.execute_float(widen).unwrap();
+            let expected = if value.value.is_nan() {
+                0x7fc00000
+            } else {
+                value.value.to_bits() as u32
+            };
+            assert_eq!(cpu.f[2], 0xffffffff00000000 | u64::from(expected));
+            assert_eq!(cpu.csrs.fcsr, u8::from(value.status.contains(Status::INVALID_OP)) << 4);
+            for delta in [0u32, 0xfff, 0x1000, 0x1001] {
+                let input = expected.wrapping_add(delta);
+                let exact: StatusAnd<Half> =
+                    Single::from_bits(u128::from(input)).convert_r(Round::NearestTiesToEven, &mut false);
+                cpu.csrs.fcsr = 0;
+                cpu.f[1] = 0xffffffff00000000 | u64::from(input);
+                cpu.execute_float(narrow).unwrap();
+                let value = if exact.value.is_nan() {
+                    0x7e00
+                } else {
+                    exact.value.to_bits() as u16
+                };
+                assert_eq!(cpu.f[2], 0xffffffffffff0000 | u64::from(value));
+                let flags = u8::from(exact.status.contains(Status::INVALID_OP)) << 4
+                    | u8::from(exact.status.contains(Status::OVERFLOW)) << 2
+                    | u8::from(exact.status.contains(Status::UNDERFLOW)) << 1
+                    | u8::from(exact.status.contains(Status::INEXACT));
+                assert_eq!(cpu.csrs.fcsr, flags);
+            }
+        }
+    }
 
     #[test]
     fn conversions_match_apfloat() {

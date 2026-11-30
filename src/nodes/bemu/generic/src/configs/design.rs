@@ -110,9 +110,7 @@ fn accelerator(
             max_private_vbank: frontend.max_private_vbank as usize,
             shared_vbank_base: frontend.shared_vbank_base as usize,
         },
-        ball_domain: BallDomainConfig {
-            balls: domain.balls.clone(),
-        },
+        ball_domain: BallDomainConfig::new(domain.balls.clone()),
     }
 }
 

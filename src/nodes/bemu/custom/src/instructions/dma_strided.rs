@@ -70,10 +70,31 @@ fn transfer(xs1: u64, xs2: u64, ctx: &mut ExecContext, write: bool, blocks: bool
         last < ctx.banks[bank].len() as u64 / 16,
         "strided DMA: bank span exceeded"
     );
-    for i in 0..g.rows {
+    let trace = generic::trace::mtrace_enabled();
+    let block_rows = mask + 1;
+    let mut i = 0;
+    while i < g.rows {
         let address = g.address + (i >> g.block_log2) * g.memory_stride + (i & mask) * 16;
         let row = g.first + (i >> g.block_log2) * g.bank_stride + (i & mask);
         let offset = row as usize * 16;
+        if !trace && g.bytes == 16 && address % 8 == 0 {
+            let contiguous = if g.bank_stride == block_rows && g.memory_stride == block_rows * 16 {
+                g.rows - i
+            } else {
+                block_rows - (i & mask)
+            };
+            let rows = ctx.memory.contiguous_ddr_rows(address, contiguous, write);
+            if rows > 0 {
+                let span = offset..offset + rows as usize * 16;
+                if write {
+                    ctx.memory.write_buffer(address, &ctx.banks[bank][span]);
+                } else {
+                    ctx.memory.read_buffer(address, &mut ctx.banks[bank][span]);
+                }
+                i += rows;
+                continue;
+            }
+        }
         let mut data = [0u8; 16];
         if write {
             data.copy_from_slice(&ctx.banks[bank][offset..offset + 16]);
@@ -82,20 +103,23 @@ fn transfer(xs1: u64, xs2: u64, ctx: &mut ExecContext, write: bool, blocks: bool
             ctx.memory.read_buffer(address, &mut data[..g.bytes]);
             ctx.banks[bank][offset..offset + 16].copy_from_slice(&data);
         }
-        generic::trace::mtrace(generic::trace::MTraceEvent {
-            is_write: !write,
-            is_shared: false,
-            channel: 0,
-            hart_id: ctx.hart_id as u64,
-            rob_id: ctx.inst_id as u32,
-            vbank_id: g.bank as u32,
-            pbank_id: ctx.reported_physical_bank(g.bank, bank),
-            group_id: g.group as u32,
-            addr: row as u32,
-            write_mask: if write { 0 } else { 0xffff },
-            data_lo: u64::from_le_bytes(data[..8].try_into().unwrap()),
-            data_hi: u64::from_le_bytes(data[8..].try_into().unwrap()),
-        });
+        if trace {
+            generic::trace::mtrace(generic::trace::MTraceEvent {
+                is_write: !write,
+                is_shared: false,
+                channel: 0,
+                hart_id: ctx.hart_id as u64,
+                rob_id: ctx.inst_id as u32,
+                vbank_id: g.bank as u32,
+                pbank_id: ctx.reported_physical_bank(g.bank, bank),
+                group_id: g.group as u32,
+                addr: row as u32,
+                write_mask: if write { 0 } else { 0xffff },
+                data_lo: u64::from_le_bytes(data[..8].try_into().unwrap()),
+                data_hi: u64::from_le_bytes(data[8..].try_into().unwrap()),
+            });
+        }
+        i += 1;
     }
     if !write {
         let valid = ctx.config(g.bank).valid_rows;

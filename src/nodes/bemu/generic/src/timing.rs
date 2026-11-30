@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::VecDeque,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
@@ -31,6 +31,8 @@ enum Residency {
 pub struct CpuCache {
     tags: Vec<AtomicU64>,
     highest_line: AtomicU64,
+    /// One bit per 4 KiB page modulo 256 MiB. Colliding pages still check the actual cache tags.
+    installed_pages: Box<[AtomicU64; 1024]>,
 }
 
 impl CpuCache {
@@ -39,25 +41,64 @@ impl CpuCache {
         Self {
             tags: (0..lines).map(|_| AtomicU64::new(u64::MAX)).collect(),
             highest_line: AtomicU64::new(0),
+            installed_pages: Box::new([const { AtomicU64::new(0) }; 1024]),
         }
     }
 
     #[inline]
+    /// The tags and their index mask, for translated code that checks a hit itself.
+    pub(crate) fn tags(&self) -> (*const AtomicU64, u64) {
+        (self.tags.as_ptr(), self.tags.len() as u64 - 1)
+    }
+
     pub fn access(&self, address: u64, write: bool) {
         let line = address >> 6;
         let slot = &self.tags[line as usize & (self.tags.len() - 1)];
         let old = slot.load(Ordering::Relaxed);
-        let dirty = write || (old >> 1 == line && old & 1 != 0);
-        let new = (line << 1) | u64::from(dirty);
-        if write || new != old {
-            // Publish the bound before a new tag. Eviction never lowers it.
-            if old >> 1 != line && line > self.highest_line.load(Ordering::Relaxed) {
-                self.highest_line.fetch_max(line, Ordering::Release);
+        if old >> 1 == line {
+            if write {
+                slot.store((line << 1) | 1, Ordering::Release);
             }
-            slot.store(new, Ordering::Release);
+            return;
         }
+        // Publish the bound before installing a different tag. Eviction never lowers it.
+        if line > self.highest_line.load(Ordering::Relaxed) {
+            self.highest_line.fetch_max(line, Ordering::Release);
+        }
+        let page = line >> 6;
+        let word = &self.installed_pages[(page as usize >> 6) & (self.installed_pages.len() - 1)];
+        let bit = 1u64 << (page & 63);
+        if word.load(Ordering::Relaxed) & bit == 0 {
+            word.fetch_or(bit, Ordering::Release);
+        }
+        slot.store((line << 1) | u64::from(write), Ordering::Release);
     }
 
+    /// A 4 KiB page spans 64 cache lines. A cache that has never reached the
+    /// page cannot hold any of them.
+    fn contains_page(&self, first_line: u64) -> bool {
+        let highest = self.highest_line.load(Ordering::Acquire);
+        if first_line > highest {
+            return false;
+        }
+        let page = first_line >> 6;
+        let word = &self.installed_pages[(page as usize >> 6) & (self.installed_pages.len() - 1)];
+        if word.load(Ordering::Acquire) & (1u64 << (page & 63)) == 0 {
+            return false;
+        }
+        let start = first_line as usize & (self.tags.len() - 1);
+        // The low line bits select the slot. Within an aligned 4 KiB page
+        // consecutive tags occupy consecutive slots, even in a cache smaller than a page.
+        let count = (highest - first_line + 1).min(64).min(self.tags.len() as u64) as usize;
+        let (groups, tail) = self.tags[start..start + count].as_chunks::<4>();
+        let matches = |tag: &AtomicU64| tag.load(Ordering::Acquire) >> 7 == page;
+        groups
+            .iter()
+            .any(|g| matches(&g[0]) | matches(&g[1]) | matches(&g[2]) | matches(&g[3]))
+            || tail.iter().any(matches)
+    }
+
+    #[cfg(test)]
     fn state(&self, line: u64) -> Residency {
         if line > self.highest_line.load(Ordering::Acquire) {
             return Residency::Absent;
@@ -101,28 +142,38 @@ impl CpuCache {
 
 #[derive(Default)]
 pub struct Calendar {
-    intervals: BTreeMap<u64, u64>,
+    intervals: VecDeque<(u64, u64)>,
     busy_cycles: u64,
 }
 
 impl Calendar {
     pub fn reserve(&mut self, mut start: u64, duration: u64, minimum: u64) -> u64 {
-        while self.intervals.first_key_value().is_some_and(|(_, &end)| end <= minimum) {
-            self.intervals.pop_first();
+        while self.intervals.front().is_some_and(|&(_, end)| end <= minimum) {
+            self.intervals.pop_front();
         }
-        if let Some((_, &end)) = self.intervals.range(..=start).next_back() {
-            start = start.max(end);
-        }
-        for (&next, &end) in self.intervals.range(start..) {
-            if start + duration <= next {
-                break;
+        let end = if self.intervals.back().is_none_or(|&(_, end)| end <= start) {
+            let end = start + duration;
+            self.intervals.push_back((start, end));
+            end
+        } else {
+            let mut index = self.intervals.partition_point(|&(begin, _)| begin <= start);
+            if index > 0 {
+                start = start.max(self.intervals[index - 1].1);
             }
-            start = end;
-        }
-        self.intervals.insert(start, start + duration);
+            while let Some(&(next, end)) = self.intervals.get(index) {
+                if start + duration <= next {
+                    break;
+                }
+                start = end;
+                index += 1;
+            }
+            let end = start + duration;
+            self.intervals.insert(index, (start, end));
+            end
+        };
         // Reservations do not overlap; retired intervals still count as bus service.
         self.busy_cycles += duration;
-        start + duration
+        end
     }
 }
 
@@ -163,7 +214,7 @@ impl DeviceTime {
         let pending: u64 = ddr
             .intervals
             .iter()
-            .map(|(&start, &end)| {
+            .map(|&(start, end)| {
                 if start >= total {
                     end - start
                 } else if end > total {
@@ -192,6 +243,7 @@ pub struct HartTime {
     maintenance: Calendar,
     transport: Vec<Calendar>,
     dma: DmaLayout,
+    spans: Vec<(u64, u64)>,
 }
 
 impl HartTime {
@@ -199,11 +251,10 @@ impl HartTime {
         &mut self,
         source: usize,
         start: u64,
-        ranges: impl Iterator<Item = (u64, usize)>,
+        ranges: impl ExactSizeIterator<Item = (u64, usize)> + Clone,
         phases: &ServicePhases,
     ) -> u64 {
-        let ranges: Vec<_> = ranges.collect();
-        let total_rows: u64 = ranges.iter().map(|(_, bytes)| (*bytes as u64).div_ceil(16)).sum();
+        let total_rows: u64 = ranges.clone().map(|(_, bytes)| (bytes as u64).div_ceil(16)).sum();
         let cpus = self.device.cpus.get().expect("CPU cache participants configured");
         let minimum = self.device.minimum();
         let mut end = start + phases.prepare;
@@ -212,7 +263,7 @@ impl HartTime {
         for (address, bytes) in ranges {
             assert!(address & 15 == 0 && bytes > 0 && (address & 4095) + bytes as u64 <= 4096);
             let page = (address >> 12) << 6;
-            let resident = (page..page + 64).any(|line| cpus.iter().any(|cpu| cpu.state(line) != Residency::Absent));
+            let resident = cpus.iter().any(|cpu| cpu.contains_page(page));
             let mut maintenance = 0;
             if resident {
                 for line in (address >> 6)..=((address + bytes as u64 - 1) >> 6) {
@@ -272,6 +323,7 @@ impl HartTime {
             maintenance: Calendar::default(),
             transport: (0..2 * channels).map(|_| Calendar::default()).collect(),
             dma,
+            spans: Vec::new(),
         }
     }
 
@@ -280,13 +332,12 @@ impl HartTime {
         source: usize,
         start: u64,
         rows: u64,
-        ranges: impl Iterator<Item = (u64, usize)>,
+        ranges: impl ExactSizeIterator<Item = (u64, usize)> + Clone,
         local: Option<u64>,
         write: bool,
     ) -> u64 {
-        let ranges: Vec<_> = ranges.collect();
         // Local storage has no DDR footprint, but still supplies its latency.
-        if ranges.is_empty() {
+        if ranges.len() == 0 {
             return match local {
                 Some(cycles) => cycles,
                 None => 0,
@@ -298,11 +349,12 @@ impl HartTime {
         let mut drain_cycles = 0;
         let mut single_rows = 0;
         let row_bytes = ranges
-            .iter()
-            .map(|(_, bytes)| *bytes as u64)
+            .clone()
+            .map(|(_, bytes)| bytes as u64)
             .sum::<u64>()
             .div_ceil(rows);
-        let mut spans: Vec<(u64, u64)> = Vec::new();
+        let spans = &mut self.spans;
+        spans.clear();
         let mut maintenance = 0;
         let mut first = None;
         // Preparation unites the rows of one page, gaps included, into one maintained range.
@@ -310,7 +362,7 @@ impl HartTime {
         let mut maintain = |low: u64, high: u64| {
             // The Home answers whether the page has a line in any cache; a page with none skips its lines.
             let page = (low >> 12) << 6;
-            if (page..page + 64).all(|line| cpus.iter().all(|cpu| cpu.state(line) == Residency::Absent)) {
+            if !cpus.iter().any(|cpu| cpu.contains_page(page)) {
                 first.get_or_insert(Residency::Absent);
                 maintenance += 1;
                 return;
@@ -360,9 +412,42 @@ impl HartTime {
         // single-beat AR for each half of that row; adjacent checked ranges
         // do not turn them into an aligned burst. Partial rows never burst.
         let divide_shape = spans.len() > 1 && row_bytes == 16 && spans.iter().any(|(_, bytes)| *bytes > 16);
-        for (address, bytes) in spans {
+        for &(address, bytes) in spans.iter() {
             let end = address + bytes;
             let mut at = address;
+            if bytes == 0 {
+                continue;
+            }
+            if row_bytes <= 16 && row_bytes.is_power_of_two() && (row_bytes < 16 || !write && address & 15 != 0) {
+                // An aligned power-of-two row fits one beat. For a misaligned
+                // row, each interior beat boundary splits exactly one row;
+                // for writes only a 4 KiB boundary splits the transaction.
+                let count = bytes.div_ceil(row_bytes);
+                let split = address & (row_bytes - 1) != 0;
+                if write {
+                    let crossings = if split {
+                        ((address & 4095) + bytes - 1) / 4096
+                    } else {
+                        0
+                    };
+                    let transactions = count + crossings;
+                    bursts += transactions;
+                    drain_cycles += transactions * 4u64.div_ceil(self.device.ddr_beat_rows);
+                } else {
+                    let crossings = if split { ((address & 15) + bytes - 1) / 16 } else { 0 };
+                    bursts += count + crossings;
+                    beats += count + crossings;
+                    single_rows += count;
+                }
+                continue;
+            }
+            if !write && row_bytes >= 16 && address & 15 == 0 {
+                // Page splits are beat-aligned; summing the streamed beats
+                // gives the same count as charging each page separately.
+                bursts += ((address & 4095) + bytes).div_ceil(4096);
+                beats += bytes.div_ceil(16);
+                continue;
+            }
             if row_bytes < 16 || (!write && address & 15 != 0) {
                 while at < end {
                     let count = row_bytes.min(end - at);
@@ -484,8 +569,8 @@ mod tests {
                 retire: 7,
             },
         );
-        let preparations: Vec<_> = hart.maintenance.intervals.iter().map(|(&a, &b)| (a, b)).collect();
-        let streams: Vec<_> = hart.transport[0].intervals.iter().map(|(&a, &b)| (a, b)).collect();
+        let preparations: Vec<_> = hart.maintenance.intervals.iter().copied().collect();
+        let streams: Vec<_> = hart.transport[0].intervals.iter().copied().collect();
         assert_eq!(preparations.len(), 2);
         assert_eq!(streams.len(), 2);
         assert!(preparations[1].0 >= streams[0].1 + 2);
@@ -549,6 +634,84 @@ mod tests {
                 // Only the first page is resident. Its remaining lines use Home-local probes;
                 // the following fully absent page still takes the existing page-query path.
                 assert_eq!(results[0] - results[1], (bytes.min(4096) / 64) - 1);
+            }
+        }
+    }
+
+    #[test]
+    fn dma_row_and_page_splits_keep_their_bus_cycles() {
+        // (rows, bytes, page offset, write, DDR beat rows, duration, DDR busy cycles)
+        for (rows, bytes, offset, write, beat, duration, busy) in [
+            (3, 47, 1, false, 4, 115, 2),
+            (7, 55, 4093, false, 4, 236, 3),
+            (8, 31, 4093, true, 3, 190, 18),
+            (4, 31, 4088, true, 8, 87, 4),
+            (1024, 16383, 4080, false, 4, 2193, 256),
+            (3, 5, 4095, true, 1, 98, 16),
+        ] {
+            let d = Arc::new(DeviceTime::new(Arc::new(crate::clint::Clint::new(1)), beat));
+            d.threads.set(vec![]).unwrap();
+            assert!(d.cpus.set(vec![Arc::new(CpuCache::new(64))]).is_ok());
+            let mut h = HartTime::new(
+                d.clone(),
+                DmaLayout {
+                    read_row_cycles: 2,
+                    range_maintenance: true,
+                    channel_by_source: vec![0],
+                },
+            );
+            let cycles = h.transfer(0, 100, rows, [(0x8000_0000 + offset, bytes)].into_iter(), None, write);
+            assert_eq!(cycles, duration);
+            assert_eq!(d.ddr.lock().unwrap().busy_cycles, busy);
+        }
+    }
+
+    #[test]
+    fn checking_adjacent_full_rows_together_preserves_transfer_timing() {
+        let base = 0x8000_0fd0;
+        for write in [false, true] {
+            for block_rows in [1, 2, 4, 8, 16] {
+                let rows = 96;
+                let run = |grouped| {
+                    let device = Arc::new(DeviceTime::new(Arc::new(crate::clint::Clint::new(1)), 4));
+                    assert!(device.threads.set(vec![]).is_ok());
+                    let cache = Arc::new(CpuCache::new(128));
+                    assert!(device.cpus.set(vec![cache.clone()]).is_ok());
+                    cache.access(base, true);
+                    cache.access(base + 256, false);
+                    let mut hart = HartTime::new(
+                        device.clone(),
+                        DmaLayout {
+                            read_row_cycles: 2,
+                            range_maintenance: true,
+                            channel_by_source: vec![0],
+                        },
+                    );
+                    // check_range splits each footprint at 4 KiB boundaries.
+                    let group = if grouped { rows } else { block_rows };
+                    let mut ranges = Vec::new();
+                    for first in (0..rows).step_by(group) {
+                        let mut addr = base + (first * 16) as u64;
+                        let end = addr + (group.min(rows - first) * 16) as u64;
+                        while addr < end {
+                            let next = end.min((addr & !4095) + 4096);
+                            ranges.push((addr, (next - addr) as usize));
+                            addr = next;
+                        }
+                    }
+                    let cycles = hart.transfer(0, 10, rows as u64, ranges.into_iter(), None, write);
+                    let ddr = device.ddr.lock().unwrap();
+                    (
+                        cycles,
+                        ddr.busy_cycles,
+                        ddr.intervals.clone(),
+                        hart.maintenance.intervals.clone(),
+                        hart.transport[0].intervals.clone(),
+                        cache.state(base >> 6),
+                        cache.state((base + 256) >> 6),
+                    )
+                };
+                assert_eq!(run(false), run(true));
             }
         }
     }
@@ -620,6 +783,49 @@ mod tests {
     }
 
     #[test]
+    fn page_probe_tracks_eviction_and_dirty_lines_at_all_cache_sizes() {
+        let mut seed = 81419215u32;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            u64::from(seed)
+        };
+        for lines in [2, 8, 32, 64, 256, 4096] {
+            let cache = CpuCache::new(lines);
+            for _ in 0..4096 {
+                let line = random() % 65536;
+                cache.access(line * 64, random() & 1 == 0);
+                if random() % 4 == 0 {
+                    cache.maintain(line, true);
+                }
+                // The cache can have fewer slots than a page has lines.
+                for first in [line & !63, (random() % 1024) * 64] {
+                    let expected = (first..first + 64).any(|l| cache.state(l) != Residency::Absent);
+                    assert_eq!(cache.contains_page(first), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pages_sharing_an_installation_bit_use_their_own_tags() {
+        let cache = CpuCache::new(256);
+        let page = 0x8000_0000u64;
+        let alias = page + (256 << 20);
+        cache.access(page, true);
+        cache.access(alias + 64, false);
+        assert!(cache.contains_page(page >> 6));
+        assert!(cache.contains_page(alias >> 6));
+        assert_eq!(cache.maintain(page >> 6, true), Residency::Dirty);
+        assert!(!cache.contains_page(page >> 6));
+        assert!(cache.contains_page(alias >> 6));
+        cache.access(page + 64, false);
+        assert!(!cache.contains_page(alias >> 6));
+        assert!(cache.contains_page(page >> 6));
+    }
+
+    #[test]
     fn cache_maintenance_distinguishes_dirty_clean_and_evicted_lines() {
         let cache = CpuCache::new(2);
         let address = 0x8000_0000;
@@ -682,7 +888,7 @@ mod tests {
         {
             let mut ddr = device.ddr.lock().unwrap();
             assert_eq!(ddr.busy_cycles, 8);
-            let intervals: Vec<_> = ddr.intervals.iter().map(|(&a, &b)| (a, b)).collect();
+            let intervals: Vec<_> = ddr.intervals.iter().copied().collect();
             assert_eq!(intervals.len(), 2);
             assert!(intervals[0].1 <= intervals[1].0);
             let drained = read_end.max(write_end);
@@ -714,6 +920,34 @@ mod tests {
 /// A CPU's timing: the cycles from the previous instruction's retirement to this one's. `x` holds
 /// the integer registers before the instruction.
 pub trait CpuTiming: Send {
+    /// Period of an already observed read/mask/back-branch loop contained in a resident line.
+    fn register_poll_period(&self, _pc: u64, _fallthrough: u64) -> Option<u64> {
+        None
+    }
+    fn advance_register_polls(&mut self, _cycles: u64) {
+        unreachable!()
+    }
+
+    fn additional_line_bound(&self) -> Option<u64> {
+        None
+    }
+    fn supports_blocks(&self) -> bool {
+        false
+    }
+    /// The cost of fetching the first instruction of a block, including redirection and line refill.
+    /// Only pipelines with operand-independent timing for the translated instructions opt in.
+    fn block_entry_cycles(&self, _pc: u64) -> Option<u64> {
+        None
+    }
+    fn commit_block_fetch(&mut self, _pc: u64, _sequential_pc: u64) {
+        unreachable!()
+    }
+    /// The cost of entering a block again at `pc` by a taken branch inside the fetch line of `pc`,
+    /// just fetched: a translated loop that stays in its line repeats it without asking.
+    fn loop_entry_cycles(&self) -> Option<u64> {
+        None
+    }
+
     /// The cycles of the instruction at `pc`: `decoded` is its 4-byte form, `operand` the register its rs1 field
     /// names, before it.
     fn instruction(&mut self, pc: u64, instruction: u32, decoded: u32, operand: u64) -> u64;
@@ -721,6 +955,13 @@ pub trait CpuTiming: Send {
 
 /// A cache's timing: the cycles an access to `address` waits beyond a hit.
 pub trait CacheTiming: Send {
+    fn miss_bound(&self) -> Option<u64> {
+        None
+    }
+    /// Cost of the next access, before changing the tag. A cache may require instruction-by-instruction execution.
+    fn access_cost(&self, _address: u64) -> Option<u64> {
+        None
+    }
     fn access(&mut self, address: u64) -> u64;
     /// Drops every line, as fence.i or sfence.vma drops an I$.
     fn invalidate(&mut self);

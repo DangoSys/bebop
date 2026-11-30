@@ -1,6 +1,5 @@
 use super::timer::Timer;
-use super::{ant::Ant, ThreadModel};
-use generic::riscv::registers::Registers;
+use super::ThreadModel;
 use generic::tasks::{Context, Event, Record, ThreadTimer, ThreadWorker};
 use generic::tlink::TLink;
 use std::sync::Arc;
@@ -17,9 +16,8 @@ impl ThreadWorker for ThreadModel {
     ) {
         let tasks = &link.tasks;
         let mut stores = self.stores.lock().unwrap();
-        let mut execution = Ant {
-            cpu: Registers::new(0, descriptor[1]),
-        };
+        let execution = &mut self.ant;
+        execution.cpu.begin_ant_task(descriptor[1]);
         execution.cpu.set_register(2, descriptor[4]);
         execution.cpu.set_register(4, stores.tls.base);
         execution.cpu.set_register(10, descriptor[3]);

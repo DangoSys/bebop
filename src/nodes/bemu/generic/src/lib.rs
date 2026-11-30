@@ -9,6 +9,8 @@ pub mod configs;
 pub mod ddr;
 pub mod guest;
 pub mod hlink;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+mod native;
 pub mod operators;
 pub mod options;
 pub mod riscv;

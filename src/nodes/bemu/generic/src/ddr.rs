@@ -17,9 +17,9 @@ const PAGE_BYTES: usize = 64 * 1024;
 type Reservation = (u64, Width, u64);
 
 struct Page {
-    data: Vec<AtomicU64>,
-    /// The reservations on the page, by hart. Whoever writes more than one word holds this exclusively, whoever
-    /// reads more than one holds it shared: a read sees such a write whole.
+    data: Box<[AtomicU64; PAGE_BYTES / 8]>,
+    /// Reservations and multiword writes are serialized. An even version denotes a complete snapshot.
+    version: AtomicU64,
     writes: RwLock<HashMap<u64, Reservation>>,
     /// How many reservations the page holds: a store inside one word looks here and leaves `writes` alone.
     reserved: AtomicUsize,
@@ -27,17 +27,56 @@ struct Page {
 
 impl Page {
     fn new() -> Self {
+        Self::from_words((0..PAGE_BYTES / 8).map(|_| AtomicU64::new(0)).collect())
+    }
+
+    fn from_words(data: Vec<AtomicU64>) -> Self {
         Self {
-            data: (0..PAGE_BYTES / 8).map(|_| AtomicU64::new(0)).collect(),
+            data: data.into_boxed_slice().try_into().ok().expect("DDR page word count"),
             writes: RwLock::new(HashMap::new()),
             reserved: AtomicUsize::new(0),
+            version: AtomicU64::new(0),
         }
     }
 
+    fn write_range(&self, address: u64, bytes: usize, write: impl FnOnce()) {
+        let mut reservations = self.writes.write().expect("DDR page poisoned");
+        // Only this writer may change the version while it holds the lock.
+        let version = self.version.load(Ordering::Relaxed);
+        self.version.store(version.wrapping_add(1), Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        write();
+        self.invalidate(&mut reservations, address, bytes);
+        self.version.store(version.wrapping_add(2), Ordering::Release);
+    }
+
+    fn snapshot(&self, within: usize, output: &mut [u8]) {
+        let version = self.version.load(Ordering::Acquire);
+        if version & 1 == 0 {
+            self.load(within, output);
+            std::sync::atomic::fence(Ordering::Acquire);
+            if self.version.load(Ordering::Relaxed) == version {
+                return;
+            }
+        }
+        // A writer overlapped the read. Copy once under its lock.
+        let _read = self.writes.read().expect("DDR page poisoned");
+        self.load(within, output);
+    }
+
     fn invalidate(&self, reservations: &mut HashMap<u64, Reservation>, address: u64, bytes: usize) {
+        if reservations.is_empty() {
+            return;
+        }
         reservations
             .retain(|_, (start, width, _)| *start + *width as u64 <= address || address + bytes as u64 <= *start);
         self.reserved.store(reservations.len(), Ordering::SeqCst);
+    }
+
+    #[inline(never)]
+    fn invalidate_scalar(&self, address: u64, width: Width) {
+        let mut reservations = self.writes.write().expect("DDR page poisoned");
+        self.invalidate(&mut reservations, address, width as usize);
     }
 
     fn release(&self, hart: u64) {
@@ -46,6 +85,7 @@ impl Page {
         self.reserved.store(reservations.len(), Ordering::SeqCst);
     }
 
+    #[inline(always)]
     fn read(&self, within: usize, bytes: usize) -> u64 {
         let shift = (within % 8) * 8;
         let mut value = self.data[within / 8].load(Ordering::Acquire).to_le() >> shift;
@@ -57,10 +97,12 @@ impl Page {
 
     fn load(&self, mut within: usize, mut output: &mut [u8]) {
         let head = output.len().min((8 - within % 8) % 8);
-        let word = self.data[within / 8].load(Ordering::Acquire).to_ne_bytes();
-        output[..head].copy_from_slice(&word[within % 8..within % 8 + head]);
-        within += head;
-        output = &mut output[head..];
+        if head != 0 {
+            let word = self.data[within / 8].load(Ordering::Acquire).to_ne_bytes();
+            output[..head].copy_from_slice(&word[within % 8..within % 8 + head]);
+            within += head;
+            output = &mut output[head..];
+        }
         let last = (within + output.len()) / 8;
         let mut words = output.chunks_exact_mut(8);
         for (bytes, word) in (&mut words).zip(&self.data[within / 8..]) {
@@ -75,26 +117,50 @@ impl Page {
 
     // A whole word is one store, part of a word one atomic update of its bytes: a store that holds `writes` and
     // one that does not never lose each other's bytes.
-    fn store(&self, mut within: usize, mut input: &[u8]) {
-        while !input.is_empty() {
-            let count = input.len().min(8 - within % 8);
-            let word = &self.data[within / 8];
-            if count == 8 {
-                word.store(u64::from_ne_bytes(input[..8].try_into().unwrap()), Ordering::Release);
-            } else {
-                let mut bytes = [0; 8];
-                bytes[..count].copy_from_slice(&input[..count]);
-                let shift = (within % 8) * 8;
-                let mask = (u64::MAX >> ((8 - count) * 8)) << shift;
-                let value = u64::from_le_bytes(bytes) << shift;
-                word.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
-                    Some(((old.to_le() & !mask) | value).to_le())
-                })
-                .unwrap();
-            }
-            within += count;
-            input = &input[count..];
+    /// A scalar store whose bytes all belong to the same atomic word.
+    #[inline]
+    fn write_word(&self, within: usize, width: Width, value: u64) {
+        let word = &self.data[within / 8];
+        if width == Width::Double {
+            word.store(value.to_le(), Ordering::Release);
+            return;
         }
+        let shift = (within % 8) * 8;
+        let mask = (u64::MAX >> ((8 - width as usize) * 8)) << shift;
+        let field = (value << shift) & mask;
+        word.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+            Some(((u64::from_le(old) & !mask) | field).to_le())
+        })
+        .unwrap();
+    }
+
+    fn store(&self, mut within: usize, mut input: &[u8]) {
+        let head = input.len().min((8 - within % 8) % 8);
+        if head != 0 {
+            self.store_fragment(within, &input[..head]);
+            within += head;
+            input = &input[head..];
+        }
+        let (words, tail) = input.as_chunks::<8>();
+        for (word, bytes) in self.data[within / 8..].iter().zip(words) {
+            word.store(u64::from_ne_bytes(*bytes), Ordering::Release);
+        }
+        if !tail.is_empty() {
+            self.store_fragment(within + words.len() * 8, tail);
+        }
+    }
+
+    fn store_fragment(&self, within: usize, input: &[u8]) {
+        let mut bytes = [0; 8];
+        bytes[..input.len()].copy_from_slice(input);
+        let shift = (within % 8) * 8;
+        let mask = (u64::MAX >> ((8 - input.len()) * 8)) << shift;
+        let value = u64::from_le_bytes(bytes) << shift;
+        self.data[within / 8]
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+                Some(((old.to_le() & !mask) | value).to_le())
+            })
+            .unwrap();
     }
 
     /// Replaces the `bytes` at `within`, inside one word, by `value` if they are `expected`. Returns what they were.
@@ -151,8 +217,7 @@ impl Ddr {
             let within = offset % PAGE_BYTES;
             let bytes = output.len().min(PAGE_BYTES - within);
             if let Some(page) = self.pages[offset / PAGE_BYTES].get() {
-                let _read = page.writes.read().expect("DDR page poisoned");
-                page.load(within, &mut output[..bytes]);
+                page.snapshot(within, &mut output[..bytes]);
             } else {
                 output[..bytes].fill(0);
             }
@@ -167,10 +232,25 @@ impl Ddr {
         while !input.is_empty() {
             let within = offset % PAGE_BYTES;
             let bytes = input.len().min(PAGE_BYTES - within);
-            let page = self.pages[offset / PAGE_BYTES].get_or_init(Page::new);
-            let mut reservations = page.writes.write().expect("DDR page poisoned");
-            page.store(within, &input[..bytes]);
-            page.invalidate(&mut reservations, DRAM_BASE + offset as u64, bytes);
+            let slot = &self.pages[offset / PAGE_BYTES];
+            let mut initialized = false;
+            let page = slot.get_or_init(|| {
+                if within == 0 && bytes == PAGE_BYTES {
+                    initialized = true;
+                    let words = input[..bytes]
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|word| AtomicU64::new(u64::from_ne_bytes(*word)))
+                        .collect();
+                    Page::from_words(words)
+                } else {
+                    Page::new()
+                }
+            });
+            if !initialized {
+                page.write_range(DRAM_BASE + offset as u64, bytes, || page.store(within, &input[..bytes]));
+            }
             offset += bytes;
             input = &input[bytes..];
         }
@@ -185,21 +265,30 @@ impl Ddr {
             let bytes = (end - offset).min(PAGE_BYTES - within);
             if value != 0 || self.pages[offset / PAGE_BYTES].get().is_some() {
                 let page = self.pages[offset / PAGE_BYTES].get_or_init(Page::new);
-                let mut reservations = page.writes.write().expect("DDR page poisoned");
-                let mut cursor = within;
-                while cursor < within + bytes {
-                    let count = (8 - cursor % 8).min(within + bytes - cursor);
-                    page.store(cursor, &[value; 8][..count]);
-                    cursor += count;
-                }
-                page.invalidate(&mut reservations, DRAM_BASE + offset as u64, bytes);
+                page.write_range(DRAM_BASE + offset as u64, bytes, || {
+                    let mut cursor = within;
+                    while cursor < within + bytes {
+                        let count = (8 - cursor % 8).min(within + bytes - cursor);
+                        page.store(cursor, &[value; 8][..count]);
+                        cursor += count;
+                    }
+                });
             }
             offset += bytes;
         }
         Ok(())
     }
 
-    #[inline]
+    #[inline(always)]
+    /// The host byte of a DDR address on an allocated page, and the page's reservation count.
+    pub(crate) fn host(&self, address: u64) -> Option<(*mut u8, *const AtomicUsize)> {
+        let offset = self.offset(address, 1).ok()?;
+        let page = self.pages[offset / PAGE_BYTES].get()?;
+        // SAFETY: within a page's words.
+        let host = unsafe { (page.data.as_ptr() as *mut u8).add(offset % PAGE_BYTES) };
+        Some((host, &page.reserved))
+    }
+
     pub fn read(&self, address: u64, width: Width) -> Result<u64, BusError> {
         let offset = self.offset(address, width as usize)?;
         let Some(page) = self.pages[offset / PAGE_BYTES].get() else {
@@ -207,30 +296,26 @@ impl Ddr {
         };
         let within = offset % PAGE_BYTES;
         if within % 8 + width as usize > 8 {
-            let _read = page.writes.read().expect("DDR page poisoned");
-            return Ok(page.read(within, width as usize));
+            let mut bytes = [0; 8];
+            self.read_buffer(address, &mut bytes[..width as usize])?;
+            return Ok(u64::from_le_bytes(bytes));
         }
         Ok(page.read(within, width as usize))
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn write(&self, address: u64, width: Width, value: u64) -> Result<(), BusError> {
         let offset = self.offset(address, width as usize)?;
         let page = self.pages[offset / PAGE_BYTES].get_or_init(Page::new);
         let within = offset % PAGE_BYTES;
-        let bytes = &value.to_le_bytes()[..width as usize];
         if within % 8 + width as usize > 8 {
-            let mut reservations = page.writes.write().expect("DDR page poisoned");
-            page.store(within, bytes);
-            page.invalidate(&mut reservations, address, width as usize);
-            return Ok(());
+            return self.write_buffer(address, &value.to_le_bytes()[..width as usize]);
         }
-        page.store(within, bytes);
+        page.write_word(within, width, value);
         // A reservation taken while this store was under way is not seen here: its store-conditional finds
         // another value than it loaded, or the store happened before the load for all anyone can tell.
         if page.reserved.load(Ordering::SeqCst) != 0 {
-            let mut reservations = page.writes.write().expect("DDR page poisoned");
-            page.invalidate(&mut reservations, address, width as usize);
+            page.invalidate_scalar(address, width);
         }
         Ok(())
     }
@@ -368,6 +453,26 @@ mod tests {
         memory.load_reserved(0, address, Width::Double).unwrap();
         memory.clear_reservations();
         assert!(!memory.store_conditional(0, address, Width::Double, 21).unwrap());
+    }
+
+    #[test]
+    fn buffered_fragments_preserve_the_bytes_outside_each_transfer() {
+        let memory = Ddr::new(PAGE_BYTES * 2);
+        let start = DRAM_BASE + PAGE_BYTES as u64 - 16;
+        let input: [u8; 32] = std::array::from_fn(|i| i as u8 * 7);
+        for offset in 0..24 {
+            for bytes in 0..=input.len() {
+                let mut expected = [0x5a; 64];
+                memory.write_buffer(start, &expected).unwrap();
+                memory.write_buffer(start + offset as u64, &input[..bytes]).unwrap();
+                expected[offset..offset + bytes].copy_from_slice(&input[..bytes]);
+                let mut result = [0; 64];
+                memory.read_buffer(start, &mut result).unwrap();
+                assert_eq!(result, expected);
+                memory.read_buffer(start + offset as u64, &mut result[..bytes]).unwrap();
+                assert_eq!(result[..bytes], input[..bytes]);
+            }
+        }
     }
 
     #[test]

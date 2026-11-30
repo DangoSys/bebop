@@ -120,3 +120,62 @@ fn data_and_management_wait_but_posted_commands_and_fetch_do_not() {
         assert_eq!(registers.csrs.cycle, 3 + waited.get());
     }
 }
+
+#[test]
+fn ant_reloads_changed_code_and_resets_a_cancelled_task() {
+    let now = Cell::new(13);
+    let mut memory = Memory {
+        instruction: 0,
+        now: &now,
+        expected_access_cycle: 13,
+        value: 0,
+    };
+    let mmu = Mmu::default();
+    let inputs = super::input::Inputs::default();
+    let mut cpu = Registers::for_ant();
+    for value in [13, 5, 13] {
+        cpu.begin_ant_task(0);
+        assert_eq!(cpu.register(10), 0);
+        assert_eq!(cpu.csrs.instret, 0);
+        let addi = (value << 20) | 0x00050513;
+        assert!(matches!(
+            cpu.step_ant(&mut memory, &mmu, &inputs, addi),
+            Step::Retired { .. }
+        ));
+        assert_eq!(cpu.register(10), u64::from(value));
+        assert_eq!(cpu.csrs.instret, 1);
+        assert!(matches!(
+            cpu.step_ant(&mut memory, &mmu, &inputs, 0x7b),
+            Step::Custom(_)
+        ));
+    }
+}
+
+#[test]
+fn data_translation_observes_privilege_and_pmp_changes() {
+    use super::{Access, Privilege};
+    let now = Cell::new(0);
+    let mut memory = Memory {
+        instruction: 0,
+        now: &now,
+        expected_access_cycle: 0,
+        value: 42,
+    };
+    let mmu = Mmu::default();
+    let mut regs = Registers::new(0, 0);
+    regs.privilege = Privilege::Supervisor;
+    regs.csrs.pmp.set_address(0, 1024);
+    regs.csrs.pmp.set_config(0, 0x0b); // 4 KiB TOR, read and write.
+    assert_eq!(
+        regs.load(&mut memory, &mmu, 256, Width::Word, Access::Load).unwrap(),
+        42
+    );
+    regs.store(&mut memory, &mmu, 256, Width::Word, 7).unwrap();
+    regs.csrs.pmp.set_config(0, 0x08); // Same region, all S-mode permissions cleared.
+    assert!(regs.load(&mut memory, &mmu, 256, Width::Word, Access::Load).is_err());
+    assert!(regs.store(&mut memory, &mmu, 256, Width::Word, 8).is_err());
+    regs.privilege = Privilege::Machine;
+    assert_eq!(regs.load(&mut memory, &mmu, 256, Width::Word, Access::Load).unwrap(), 7);
+    regs.privilege = Privilege::Supervisor;
+    assert!(regs.load(&mut memory, &mmu, 256, Width::Word, Access::Load).is_err());
+}

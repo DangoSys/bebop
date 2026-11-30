@@ -1,6 +1,6 @@
 use super::{Engine, Fault};
 use rustc_apfloat::{
-    ieee::{Double, Single},
+    ieee::Double,
     Float, Round, Status, StatusAnd,
 };
 
@@ -18,6 +18,26 @@ impl Engine {
             return Err(self.illegal());
         }
         let double = format == 1;
+        // FMV copies bits, including NaN payloads and unboxed single values.
+        if opcode == 0x53 && rs2 == 0 && funct == 0 {
+            match op {
+                0x70 | 0x71 => {
+                    if rd != 0 {
+                        self.x[rd] = if double { self.f[rs1] } else { self.f[rs1] as i32 as u64 };
+                    }
+                    return Ok(());
+                }
+                0x78 | 0x79 => {
+                    self.f[rd] = if double {
+                        self.x[rs1]
+                    } else {
+                        0xffff_ffff_0000_0000 | (self.x[rs1] as u32 as u64)
+                    };
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         let single = |bits: u64| {
             if bits >> 32 == u32::MAX as u64 {
                 bits & 0xffffffff
@@ -32,10 +52,13 @@ impl Engine {
         let bits = if double { 64 } else { 32 };
         let sign = 1u64 << (bits - 1);
         let operation = op & !3;
-        if operation == 0x20 && !self.fp64 {
+        if opcode == 0x53 && operation == 0x20 && !self.fp64 {
             return Err(self.illegal());
         }
-        if self.vector.elen < 64 && (operation == 0x20 || (matches!(operation, 0x60 | 0x68) && rs2 >= 2)) {
+        if opcode == 0x53
+            && self.vector.elen < 64
+            && (operation == 0x20 || (matches!(operation, 0x60 | 0x68) && rs2 >= 2))
+        {
             return Err(self.illegal());
         }
         let uses_rounding = opcode != 0x53 || matches!(operation, 0 | 4 | 8 | 12 | 0x20 | 0x2c | 0x60 | 0x68);
@@ -55,6 +78,12 @@ impl Engine {
         let mut preserve = false;
         let result = if opcode != 0x53 || matches!(operation, 0 | 4 | 8 | 12) {
             let operation = if opcode != 0x53 { opcode } else { operation };
+            if !double && self.fcsr & 1 != 0 && rm == Round::NearestTiesToEven {
+                if let Some(value) = super::float::normal_result(a, b, c, operation) {
+                    self.f[rd] = 0xffff_ffff_0000_0000 | value;
+                    return Ok(());
+                }
+            }
             super::float::arithmetic(a, b, c, operation, bits, rm)
         } else {
             match operation {
@@ -93,7 +122,7 @@ impl Engine {
                     if double {
                         minmax::<Double>(a, b, funct == 1)
                     } else {
-                        minmax::<Single>(a, b, funct == 1)
+                        super::float::minmax32(a as u32, b as u32, funct == 1)
                     }
                 }
                 0x2c if rs2 == 0 => super::vector::sqrt(a, !double, rm),
@@ -140,67 +169,51 @@ impl Engine {
                     if double { 32 } else { 64 },
                     rm,
                 ),
+                0x50 if !double && funct <= 2 => {
+                    integer = true;
+                    super::float::compare32(a as u32, b as u32, funct)
+                }
                 0x50 if funct <= 2 => {
                     integer = true;
-                    let (nan, signaling, eq, lt, le) = if double {
-                        let a = Double::from_bits(a.into());
-                        let b = Double::from_bits(b.into());
-                        (
-                            a.is_nan() || b.is_nan(),
-                            a.is_signaling() || b.is_signaling(),
-                            a == b,
-                            a < b,
-                            a <= b,
-                        )
-                    } else {
-                        let a = Single::from_bits(a.into());
-                        let b = Single::from_bits(b.into());
-                        (
-                            a.is_nan() || b.is_nan(),
-                            a.is_signaling() || b.is_signaling(),
-                            a == b,
-                            a < b,
-                            a <= b,
-                        )
-                    };
+                    let a = Double::from_bits(a.into());
+                    let b = Double::from_bits(b.into());
+                    let nan = a.is_nan() || b.is_nan();
+                    let signaling = a.is_signaling() || b.is_signaling();
                     let status = if signaling || (funct != 2 && nan) {
                         Status::INVALID_OP
                     } else {
                         Status::OK
                     };
                     status.and(u64::from(match funct {
-                        0 => le,
-                        1 => lt,
-                        2 => eq,
+                        0 => a <= b,
+                        1 => a < b,
+                        2 => a == b,
                         _ => unreachable!(),
                     }))
+                }
+                0x60 if !double && rs2 <= 3 => {
+                    integer = true;
+                    let width = if rs2 < 2 { 32 } else { 64 };
+                    super::float::single_to_int(a as u32, width, rs2 & 1 == 0, rm).map(|v| {
+                        if width == 32 {
+                            v as i32 as u64
+                        } else {
+                            v
+                        }
+                    })
                 }
                 0x60 if rs2 <= 3 => {
                     integer = true;
                     let signed = rs2 & 1 == 0;
                     let width = if rs2 < 2 { 32 } else { 64 };
-                    let mut result = if double {
-                        let a = Double::from_bits(a.into());
-                        if signed {
-                            a.to_i128_r(width, rm, &mut false).map(|v| v as u64)
-                        } else {
-                            a.to_u128_r(width, rm, &mut false).map(|v| v as u64)
-                        }
+                    let a = Double::from_bits(a.into());
+                    let mut result = if signed {
+                        a.to_i128_r(width, rm, &mut false).map(|v| v as u64)
                     } else {
-                        let a = Single::from_bits(a.into());
-                        if signed {
-                            a.to_i128_r(width, rm, &mut false).map(|v| v as u64)
-                        } else {
-                            a.to_u128_r(width, rm, &mut false).map(|v| v as u64)
-                        }
+                        a.to_u128_r(width, rm, &mut false).map(|v| v as u64)
                     };
                     if result.status.contains(Status::INVALID_OP) {
-                        let negative = a & sign != 0
-                            && if double {
-                                !Double::from_bits(a.into()).is_nan()
-                            } else {
-                                !Single::from_bits(a.into()).is_nan()
-                            };
+                        let negative = a.is_negative() && !a.is_nan();
                         result.value = match (signed, negative) {
                             (true, true) => 1u64 << (width - 1),
                             (true, false) => (1u64 << (width - 1)) - 1,
@@ -213,39 +226,7 @@ impl Engine {
                     }
                     result
                 }
-                0x68 if rs2 <= 3 => {
-                    if double {
-                        match rs2 {
-                            0 => Double::from_i128_r(self.x[rs1] as i32 as i128, rm),
-                            1 => Double::from_u128_r(self.x[rs1] as u32 as u128, rm),
-                            2 => Double::from_i128_r(self.x[rs1] as i64 as i128, rm),
-                            3 => Double::from_u128_r(self.x[rs1] as u128, rm),
-                            _ => unreachable!(),
-                        }
-                        .map(|v| v.to_bits() as u64)
-                    } else {
-                        match rs2 {
-                            0 => Single::from_i128_r(self.x[rs1] as i32 as i128, rm),
-                            1 => Single::from_u128_r(self.x[rs1] as u32 as u128, rm),
-                            2 => Single::from_i128_r(self.x[rs1] as i64 as i128, rm),
-                            3 => Single::from_u128_r(self.x[rs1] as u128, rm),
-                            _ => unreachable!(),
-                        }
-                        .map(|v| v.to_bits() as u64)
-                    }
-                }
-                0x70 if rs2 == 0 && funct == 0 => {
-                    integer = true;
-                    Status::OK.and(if double {
-                        self.f[rs1]
-                    } else {
-                        self.f[rs1] as i32 as i64 as u64
-                    })
-                }
-                0x78 if rs2 == 0 && funct == 0 => {
-                    preserve = true;
-                    Status::OK.and(if double { self.x[rs1] } else { self.x[rs1] & 0xffffffff })
-                }
+                0x68 if rs2 <= 3 => super::float::from_integer(self.x[rs1], rs2, !double, rm),
                 _ => return Err(self.illegal()),
             }
         };
@@ -258,17 +239,10 @@ impl Engine {
         if integer {
             self.x[rd] = result.value;
         } else {
-            let value = if !preserve
-                && if double {
-                    Double::from_bits(result.value.into()).is_nan()
-                } else {
-                    Single::from_bits(result.value.into()).is_nan()
-                } {
-                if double {
-                    0x7ff8000000000000
-                } else {
-                    0x7fc00000
-                }
+            let value = if !preserve && double && result.value & 0x7fff_ffff_ffff_ffff > 0x7ff0_0000_0000_0000 {
+                0x7ff8_0000_0000_0000
+            } else if !preserve && !double && result.value as u32 & 0x7fff_ffff > 0x7f80_0000 {
+                0x7fc0_0000
             } else {
                 result.value
             };

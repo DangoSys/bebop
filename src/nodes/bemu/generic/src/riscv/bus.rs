@@ -11,6 +11,15 @@ pub enum Width {
 pub struct BusError;
 
 pub trait Bus {
+    /// Direct memory, including the data-cache accounting performed by this port.
+    fn direct_ram(&self) -> Option<(&crate::ddr::Ddr, Option<&crate::timing::CpuCache>)> {
+        None
+    }
+    /// Fetch four bytes together when the whole word is side-effect-free RAM.
+    fn fetch_ram_word(&mut self, _address: u64) -> Option<u32> {
+        None
+    }
+
     fn fetch(&mut self, address: u64, width: Width) -> Result<u64, BusError> {
         self.read(address, width)
     }

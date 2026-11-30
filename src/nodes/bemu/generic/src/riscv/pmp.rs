@@ -16,9 +16,10 @@ pub struct Pmp {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// Addresses are at most 56 bits and a NAPOT region at most 2^57 bytes: u64 holds every bound.
 struct Region {
-    start: u128,
-    limit: u128,
+    start: u64,
+    limit: u64,
     config: u8,
 }
 
@@ -62,6 +63,10 @@ impl Pmp {
         self.allows_range(address, width as usize, access, mode)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -76,12 +81,12 @@ impl Pmp {
                 0 => continue,
                 1 => {
                     let lower = if index == 0 { 0 } else { self.address[index - 1] };
-                    ((lower as u128) << 2, (encoded as u128) << 2)
+                    (lower << 2, encoded << 2)
                 }
-                2 => ((encoded as u128) << 2, ((encoded as u128) << 2) + 4),
+                2 => (encoded << 2, (encoded << 2) + 4),
                 3 => {
-                    let size = 1u128 << (encoded.trailing_ones() + 3);
-                    let start = ((encoded as u128) << 2) & !(size - 1);
+                    let size = 1u64 << (encoded.trailing_ones() + 3);
+                    let start = (encoded << 2) & !(size - 1);
                     (start, start + size)
                 }
                 _ => unreachable!(),
@@ -94,13 +99,14 @@ impl Pmp {
     }
 
     pub fn allows_range(&self, address: u64, bytes: usize, access: Access, mode: Privilege) -> bool {
-        let end = address as u128 + bytes as u128;
+        // An access that wraps lies above every region, saturated or not.
+        let end = address.saturating_add(bytes as u64);
         for region in &self.regions[..self.count] {
-            if address as u128 >= region.limit || end <= region.start {
+            if address >= region.limit || end <= region.start {
                 continue;
             }
             // The first overlapping entry must cover the entire access, even in M mode.
-            if (address as u128) < region.start || end > region.limit {
+            if address < region.start || end > region.limit {
                 return false;
             }
             if mode == Privilege::Machine && region.config & 0x80 == 0 {

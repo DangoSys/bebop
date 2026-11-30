@@ -3,10 +3,8 @@ use crate::riscv::{
     pmp::Pmp,
     Access, Privilege, Trap,
 };
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Mutex,
-};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const PPN_MASK: u64 = (1 << 44) - 1;
 const MPRV: u64 = 1 << 17;
@@ -14,33 +12,20 @@ const SUM: u64 = 1 << 18;
 const MXR: u64 = 1 << 19;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum Satp {
-    #[default]
-    Bare,
-    Sv39 {
-        asid: u16,
-        ppn: u64,
-    },
-}
+pub struct Satp(u64);
 
 impl Satp {
+    pub const BARE: Self = Self(0);
+
     pub fn read(self) -> u64 {
-        match self {
-            Self::Bare => 0,
-            Self::Sv39 { asid, ppn } => 8 << 60 | u64::from(asid) << 44 | ppn,
-        }
+        self.0
     }
 
     pub fn write(&mut self, value: u64) {
         match value >> 60 {
-            0 => *self = Self::Bare,
-            8 => {
-                *self = Self::Sv39 {
-                    asid: (value >> 44) as u16,
-                    ppn: value & PPN_MASK,
-                }
-            }
-            // The architecture requires an unsupported MODE write to leave satp unchanged.
+            0 => *self = Self::BARE,
+            8 => self.0 = value,
+            // An unsupported MODE write leaves the complete CSR unchanged.
             _ => (),
         }
     }
@@ -69,7 +54,8 @@ impl TranslationContext<'_> {
 }
 
 pub struct Mmu {
-    cache: Mutex<Cache>,
+    /// Only the hart that owns the MMU translates through it.
+    cache: RefCell<Cache>,
     generation: AtomicU64,
 }
 
@@ -78,7 +64,7 @@ static GENERATION: AtomicU64 = AtomicU64::new(1);
 impl Default for Mmu {
     fn default() -> Self {
         Self {
-            cache: Mutex::new(Cache::default()),
+            cache: RefCell::new(Cache::default()),
             generation: AtomicU64::new(GENERATION.fetch_add(1, Ordering::Relaxed)),
         }
     }
@@ -114,7 +100,7 @@ impl Default for Cache {
 
 impl Mmu {
     pub fn fence(&self) {
-        let mut cache = self.cache.lock().expect("MMU cache poisoned");
+        let mut cache = self.cache.borrow_mut();
         cache.pages.fill(None);
         self.generation
             .store(GENERATION.fetch_add(1, Ordering::Relaxed), Ordering::Release);
@@ -137,10 +123,10 @@ impl Mmu {
             return Err(access.misaligned(address));
         }
         let mode = context.effective_privilege(access);
-        let physical = if mode == Privilege::Machine || context.satp == Satp::Bare {
+        let physical = if mode == Privilege::Machine || context.satp == Satp::BARE {
             address
         } else {
-            let mut cache = self.cache.lock().expect("MMU cache poisoned");
+            let mut cache = self.cache.borrow_mut();
             let status = context.mstatus & (SUM | MXR);
             if cache.context.as_ref().is_none_or(|old| {
                 old.satp != context.satp
@@ -195,71 +181,56 @@ impl Mmu {
         if ((address << 25) as i64 >> 25) as u64 != address {
             return Err(access.page_fault(address));
         }
-        let Satp::Sv39 { ppn: root, .. } = context.satp else {
-            unreachable!()
-        };
-        // A competing page-table writer can change the PTE before the A/D update.
-        // Restarting the walk after a failed CAS is required architectural behavior.
-        'retry: loop {
-            let mut table = root << 12;
-            for level in (0..3).rev() {
-                let shift = 12 + 9 * level;
-                let pte_address = table + ((address >> shift) & 0x1ff) * 8;
-                if !context
-                    .pmp
-                    .allows(pte_address, Width::Double, Access::Load, Privilege::Supervisor)
-                {
-                    return Err(access.fault(address));
-                }
-                let pte = bus
-                    .read(pte_address, Width::Double)
-                    .map_err(|_| access.fault(address))?;
-                if pte & 1 == 0 || pte & 6 == 4 || pte >> 54 != 0 {
-                    return Err(access.page_fault(address));
-                }
-                let ppn = (pte >> 10) & PPN_MASK;
-                if pte & 0xa == 0 {
-                    if pte & 0xd0 != 0 || level == 0 {
-                        return Err(access.page_fault(address));
-                    }
-                    table = ppn << 12;
-                    continue;
-                }
-                let user = pte & 0x10 != 0;
-                if (mode == Privilege::User && !user)
-                    || (mode == Privilege::Supervisor
-                        && user
-                        && (access == Access::Fetch || context.mstatus & SUM == 0))
-                {
-                    return Err(access.page_fault(address));
-                }
-                let permitted = match access {
-                    Access::Fetch => pte & 8 != 0,
-                    Access::Load => pte & 2 != 0 || (context.mstatus & MXR != 0 && pte & 8 != 0),
-                    Access::Store => pte & 4 != 0,
-                };
-                let low_ppn = (1u64 << (9 * level)) - 1;
-                if !permitted || ppn & low_ppn != 0 {
-                    return Err(access.page_fault(address));
-                }
-                let ad = 0x40 | if access == Access::Store { 0x80 } else { 0 };
-                if pte & ad != ad {
-                    if !context
-                        .pmp
-                        .allows(pte_address, Width::Double, Access::Store, Privilege::Supervisor)
-                    {
-                        return Err(access.fault(address));
-                    }
-                    let previous = bus
-                        .compare_exchange(pte_address, Width::Double, pte, pte | ad)
-                        .map_err(|_| access.fault(address))?;
-                    if previous != pte {
-                        continue 'retry;
-                    }
-                }
-                return Ok((ppn << 12) | (address & ((1u64 << shift) - 1)));
+        let root = context.satp.read() & PPN_MASK;
+        let mut table = root << 12;
+        for level in (0..3).rev() {
+            let shift = 12 + 9 * level;
+            let pte_address = table + ((address >> shift) & 0x1ff) * 8;
+            if !context
+                .pmp
+                .allows(pte_address, Width::Double, Access::Load, Privilege::Supervisor)
+            {
+                return Err(access.fault(address));
             }
-            unreachable!();
+            let pte = bus
+                .read(pte_address, Width::Double)
+                .map_err(|_| access.fault(address))?;
+            if pte & 1 == 0 || pte & 6 == 4 || pte >> 54 != 0 {
+                return Err(access.page_fault(address));
+            }
+            let ppn = (pte >> 10) & PPN_MASK;
+            if pte & 0xa == 0 {
+                if pte & 0xd0 != 0 || level == 0 {
+                    return Err(access.page_fault(address));
+                }
+                table = ppn << 12;
+                continue;
+            }
+            let user = pte & 0x10 != 0;
+            if (mode == Privilege::User && !user)
+                || (mode == Privilege::Supervisor
+                    && user
+                    && (access == Access::Fetch || context.mstatus & SUM == 0))
+            {
+                return Err(access.page_fault(address));
+            }
+            let permitted = match access {
+                Access::Fetch => pte & 8 != 0,
+                Access::Load => pte & 2 != 0 || (context.mstatus & MXR != 0 && pte & 8 != 0),
+                Access::Store => pte & 4 != 0,
+            };
+            let low_ppn = (1u64 << (9 * level)) - 1;
+            if !permitted || ppn & low_ppn != 0 {
+                return Err(access.page_fault(address));
+            }
+            // Svade, as the hart's walker: an access to a page not yet accessed, or a store
+            // to one not yet dirty, faults; the kernel sets the bits.
+            let ad = 0x40 | if access == Access::Store { 0x80 } else { 0 };
+            if pte & ad != ad {
+                return Err(access.page_fault(address));
+            }
+            return Ok((ppn << 12) | (address & ((1u64 << shift) - 1)));
         }
+        unreachable!();
     }
 }

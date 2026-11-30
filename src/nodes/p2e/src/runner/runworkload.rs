@@ -79,13 +79,20 @@ pub fn generate_main_tcl(
     image: &Path,
     model: Option<&(PathBuf, u64)>,
     bitstream: &Path,
-    multi_fpga: bool,
     wave: bool,
     wave_start: u64,
 ) -> Result<String, String> {
     let script_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/runner");
     let path_word =
         |path: &Path| -> Result<String, String> { Ok(tcl_word(path.to_str().ok_or("Tcl paths must be UTF-8")?)) };
+    // A case partitioned over several FPGAs has one part_b<board>_f<fpga>
+    // directory beside its bitstream per FPGA.
+    let parts = std::fs::read_dir(bitstream.parent().ok_or("bitstream has no case directory")?)
+        .map_err(|e| format!("bitstream case: {e}"))?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_dir() && entry.file_name().to_string_lossy().starts_with("part_b"))
+        .count();
+    let multi_fpga = parts > 1;
     let mut tcl = format!(
         "set fpga_location {}\nset bitstream {}\nset multi_fpga {}\nset wave {}\nset wave_start {}\n",
         tcl_word(fpga_location),

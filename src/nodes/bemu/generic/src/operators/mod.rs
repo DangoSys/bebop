@@ -1,5 +1,5 @@
 mod engine;
-mod float;
+pub(crate) mod float;
 mod operator_memory;
 mod scalar;
 mod scalar_float;

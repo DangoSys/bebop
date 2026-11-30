@@ -7,7 +7,7 @@ pub const STACK_END: u64 = 0x40002000;
 pub struct OperatorMemory<'a, M> {
     banks: &'a mut M,
     constants: &'a [u8],
-    stack: Vec<u8>,
+    stack: [u8; (STACK_END - STACK_BASE) as usize],
 }
 
 impl<'a, M: Memory> OperatorMemory<'a, M> {
@@ -15,12 +15,50 @@ impl<'a, M: Memory> OperatorMemory<'a, M> {
         Self {
             banks,
             constants,
-            stack: vec![0; 4096],
+            stack: [0; (STACK_END - STACK_BASE) as usize],
         }
     }
 }
 
 impl<M: Memory> Memory for OperatorMemory<'_, M> {
+    fn read_span(&mut self, address: u64, bytes: usize) -> Option<&[u8]> {
+        let end = address.checked_add(bytes as u64)?;
+        if (CONSTANT_BASE..STACK_BASE).contains(&address) {
+            if end > STACK_BASE {
+                return None;
+            }
+            return self
+                .constants
+                .get((address - CONSTANT_BASE) as usize..(end - CONSTANT_BASE) as usize);
+        }
+        if (STACK_BASE..STACK_END).contains(&address) {
+            if end > STACK_END {
+                return None;
+            }
+            return self
+                .stack
+                .get((address - STACK_BASE) as usize..(end - STACK_BASE) as usize);
+        }
+        if address < CONSTANT_BASE && end > CONSTANT_BASE {
+            return None;
+        }
+        self.banks.read_span(address, bytes)
+    }
+    fn write_span(&mut self, address: u64, bytes: usize) -> Option<&mut [u8]> {
+        let end = address.checked_add(bytes as u64)?;
+        if (STACK_BASE..STACK_END).contains(&address) {
+            if end > STACK_END {
+                return None;
+            }
+            return self
+                .stack
+                .get_mut((address - STACK_BASE) as usize..(end - STACK_BASE) as usize);
+        }
+        if address < STACK_BASE && end > CONSTANT_BASE {
+            return None;
+        }
+        self.banks.write_span(address, bytes)
+    }
     fn ball_command(&mut self, funct7: u32, rs1: u64, rs2: u64, elapsed: u64) -> Result<(u64, u64), MemoryError> {
         self.banks.ball_command(funct7, rs1, rs2, elapsed)
     }

@@ -47,10 +47,11 @@ pub struct Cpu {
     profile_instructions: u64,
     cpu_elapsed: Duration,
     elapsed_cycles: u64,
-    timing: Box<dyn generic::timing::CpuTiming>,
+    timing: Box<dyn crate::HartPipeline>,
     instruction_cycles: u64,
     next_timer_tick: u64,
     parallel: bool,
+    unobserved_single_hart: bool,
     throttled: bool,
     exit_code: Option<i32>,
     waiting: bool,
@@ -66,7 +67,7 @@ impl Cpu {
         params: &generic::configs::CoreParams,
         options: &generic::options::ModelOptions,
         dma: generic::timing::DmaLayout,
-        timing: Box<dyn generic::timing::CpuTiming>,
+        timing: Box<dyn crate::HartPipeline>,
     ) -> Result<Self, Whatever> {
         let log_dir = &options.log_dir;
         let disasm = options.disasm;
@@ -74,7 +75,7 @@ impl Cpu {
         let endpoint = configs::Endpoint::Hart(params.hart_id);
         configs::configure(endpoint);
         std::fs::create_dir_all(log_dir).whatever_context("create hart log directory")?;
-        let hart = HartState::new(device, params, dma);
+        let hart = HartState::new(device, params, dma, options.trace.btrace);
         let hart_id = params.hart_id;
         let registers = Registers::new(hart_id as u64, DRAM_BASE);
         let mmu = Mmu::default();
@@ -120,6 +121,13 @@ impl Cpu {
             instruction_cycles: 1,
             next_timer_tick: generic::clint::TICK_CYCLES,
             parallel: device.capacity > 1,
+            unobserved_single_hart: device.capacity == 1
+                && !options.profile
+                && !options.disasm
+                && !options.trace.itrace
+                && !options.trace.mtrace
+                && !options.trace.ctrace
+                && !options.trace.btrace,
             throttled: false,
             exit_code: None,
             waiting: false,
@@ -389,7 +397,7 @@ impl Cpu {
         &self.hart
     }
 
-    pub fn step(&mut self, count: u64, rocc: &mut dyn Rocc) -> Result<(), Whatever> {
+    pub fn step<R: Rocc + ?Sized>(&mut self, count: u64, rocc: &mut R) -> Result<(), Whatever> {
         configs::configure(configs::Endpoint::Hart(self.hart_id));
         self.throttled = false;
         // Bound temporal skew without synchronizing host threads per instruction.
@@ -433,7 +441,12 @@ impl Cpu {
                 hart: self.registers.id as usize,
                 clint: &self.hart.link.clint,
                 clock: &clock,
-                memory_ready: accelerator.1,
+                unobserved: self.unobserved_single_hart && !barrier && accelerator.0 <= self.elapsed_cycles,
+                memory_ready: if accelerator.1 > self.elapsed_cycles {
+                    accelerator.1
+                } else {
+                    0
+                },
             };
             let pc = self.registers.pc;
             let call_context = (self.profile && self.call_profile.interesting(pc)).then(|| CallContext {
@@ -459,18 +472,32 @@ impl Cpu {
                 horizon: deadline.min(self.next_timer_tick),
                 limit,
             };
-            let mut event = self.registers.run(
+            let inline_registers = !self.parallel
+                && !barrier
+                && !self.profile
+                && self.disasm.is_none()
+                && accelerator.0 <= self.elapsed_cycles
+                && accelerator.1 <= self.elapsed_cycles;
+            let mut event = self.timing.run(
+                &mut self.registers,
                 &mut Port {
                     cache: Some(&self.hart.cache),
                     devices: &self.hart.link.platform,
                     memory: &self.hart.link.memory,
                     peripheral: false,
                 },
-                &self.mmu,
+                &mut self.mmu,
                 &inputs,
-                &mut *self.timing,
                 cycles,
                 &mut pace,
+                &mut |request, cycle| {
+                    if !inline_registers {
+                        return None;
+                    }
+                    let value = rocc.read_register0(request, cycle)?;
+                    self.hart.link.clint.advance_to(self.hart_id, cycle);
+                    Some((value, rocc.register0_stable_before(request, cycle)))
+                },
             );
             remaining -= limit - pace.limit;
             self.elapsed_cycles = clock.get();
@@ -502,9 +529,18 @@ impl Cpu {
                             0,
                         );
                         // Every page an instruction's DMA touches is translated
-                        // before it has any effect: a page fault stalls the
-                        // instruction and raises interrupt 16.
+                        // before it has any effect. A page fault of a user
+                        // instruction is the hart's own page fault: the OS
+                        // resolves it in the process and returns to the
+                        // instruction. Any other stalls the instruction and
+                        // raises interrupt 16.
                         match rocc.custom(guest, request, self.elapsed_cycles) {
+                            Err(trap)
+                                if matches!(trap.cause, 13 | 15)
+                                    && self.registers.privilege == generic::riscv::Privilege::User =>
+                            {
+                                Some(Err(trap))
+                            }
                             Err(trap) if matches!(trap.cause, 13 | 15) => {
                                 if self.process.is_some() {
                                     return Err(Whatever::without_source(format!(

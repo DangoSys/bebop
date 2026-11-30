@@ -271,6 +271,11 @@ impl Bus for Platform {
                     self.clint.halt();
                     Ok(())
                 }
+                (0x10000, Width::Word) => {
+                    let state = if value & 1 == 1 { "open" } else { "close" };
+                    println!("[SCU] hart {hart}: power window {state} at cycle {}", self.clint.cycles());
+                    Ok(())
+                }
                 (0x20000, Width::Byte | Width::Word) => {
                     let byte = [value as u8];
                     if self.capture_uart {

@@ -13,3 +13,6 @@ bebop-keyboard = { path = "../../lib/keyboard" }
 bebop-vga = { path = "../../lib/vga" }
 bebop-rtc = { path = "../../lib/rtc" }
 bebop-cycle-trace = { path = "../../lib/cycle-trace" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }

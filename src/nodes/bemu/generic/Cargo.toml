@@ -11,5 +11,9 @@ bebop-elf = { path = "../../lib/elf" }
 memory = { package = "bebop-memory", path = "../../lib/memory" }
 bebop-bank-hash = { path = "../../lib/bank-hash" }
 
+[target.'cfg(all(target_arch = "x86_64", target_os = "linux"))'.dependencies]
+dynasmrt = "4.0.2"
+libc = "0.2"
+
 [build-dependencies]
 prost-build = "0.13"

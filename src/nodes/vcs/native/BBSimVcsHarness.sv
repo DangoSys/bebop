@@ -26,5 +26,20 @@ module BBSimVcsHarness;
       $dumpfile(vcd_file);
       $dumpvars(0, dut);
     end
+    // The SCU power window starts and stops toggle counting inside the region.
+    // RTL registers and memories are what PrimeTime maps onto the netlist; the
+    // default policy only counts nets and cell ports.
+    if ($test$plusargs("saif")) begin
+      $set_gate_level_monitoring("rtl_on", "mda");
+      $set_toggle_region(dut);
+    end
+  end
+
+  final begin
+    if ($test$plusargs("saif")) begin : report_saif
+      string saif_file;
+      if (!$value$plusargs("saif=%s", saif_file)) $fatal(1, "+saif needs a file: +saif=<path>");
+      $toggle_report(saif_file, 1.0e-9, "BBSimVcsHarness");
+    end
   end
 endmodule

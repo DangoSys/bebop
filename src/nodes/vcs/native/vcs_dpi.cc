@@ -47,3 +47,14 @@ extern "C" void dpi_mem_pmctrace(std::uint32_t, std::uint32_t, std::uint32_t,
                                  std::uint32_t) {}
 extern "C" void dpi_mtrace_issue(std::uint32_t, std::uint32_t, std::uint32_t,
                                  std::uint32_t, std::uint32_t, std::uint32_t) {}
+extern "C" void dpi_btrace(std::uint32_t, std::uint32_t, std::uint32_t,
+                           std::uint32_t, std::uint32_t, std::uint32_t,
+                           std::uint32_t, std::uint32_t) {}
+extern "C" void dpi_ctrace(std::uint32_t, std::uint32_t, std::uint32_t,
+                           std::uint32_t, std::uint32_t, std::uint32_t,
+                           std::uint32_t, std::uint32_t) {}
+extern "C" void dpi_thread_monitor(std::uint32_t, std::uint32_t, std::uint32_t,
+                                   std::uint32_t, std::uint32_t, std::uint32_t,
+                                   std::uint32_t, std::uint32_t) {}
+extern "C" void dpi_trace_write(std::uint32_t, std::uint32_t, std::uint32_t,
+                                std::uint32_t) {}

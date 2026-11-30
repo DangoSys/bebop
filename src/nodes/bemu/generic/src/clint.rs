@@ -1,7 +1,10 @@
 pub const BASE: u64 = 0x0200_0000;
 pub const SIZE: u64 = 0x1_0000;
 pub const TICK_CYCLES: u64 = 1000;
-pub const CPU_SKEW: u64 = 4096;
+/// How far a hart's clock may run ahead of the published clock before its host thread waits:
+/// the bound on how far cross-hart events (shared flags, barriers, IPIs) land out of simulated
+/// order. 64K cycles keeps a hart's thread off the wait for most of a synchronization phase.
+pub const CPU_SKEW: u64 = 65536;
 // Logical target frequency, matching Chipyard's default peripheral clock.
 // FPGA and emulator execution speed does not change guest time units.
 pub const SOC_CLOCK_HZ: u64 = 500_000_000;
@@ -14,6 +17,7 @@ use std::sync::{
 
 #[repr(align(64))]
 struct Clock {
+    timer: OnceLock<std::thread::Thread>,
     wake: Condvar,
     lock: Mutex<()>,
     cycles: AtomicU64,
@@ -24,7 +28,15 @@ struct Clock {
     enabled: AtomicU64,
 }
 
+struct AccessWait {
+    // One owning hart CPU can wait for its local hardware threads.
+    deadline: AtomicU64,
+    lock: Mutex<()>,
+    ready: Condvar,
+}
+
 pub struct Clint {
+    task_access: Vec<AccessWait>,
     msip: Vec<AtomicU32>,
     progress: Vec<Clock>,
     participants: OnceLock<Vec<usize>>,
@@ -44,9 +56,17 @@ pub struct Clint {
 impl Clint {
     pub fn new(harts: usize) -> Self {
         Self {
+            task_access: (0..harts)
+                .map(|_| AccessWait {
+                    deadline: AtomicU64::new(u64::MAX),
+                    lock: Mutex::new(()),
+                    ready: Condvar::new(),
+                })
+                .collect(),
             msip: (0..harts).map(|_| AtomicU32::new(0)).collect(),
             progress: (0..harts)
                 .map(|_| Clock {
+                    timer: OnceLock::new(),
                     wake: Condvar::new(),
                     lock: Mutex::new(()),
                     cycles: AtomicU64::new(0),
@@ -164,16 +184,76 @@ impl Clint {
                 progress
                     .next_tick
                     .store((cycles / TICK_CYCLES + 1) * TICK_CYCLES, Ordering::Relaxed);
-                self.ticks.fetch_max(published / TICK_CYCLES, Ordering::SeqCst);
-                self.notify_pending();
+                // Several harts may cross a local tick while the shared timer still has the same value.
+                let tick = published / TICK_CYCLES;
+                if tick > self.ticks.load(Ordering::SeqCst) && self.ticks.fetch_max(tick, Ordering::SeqCst) < tick {
+                    self.notify_pending();
+                }
             }
             self.notify_progress(published, false);
-            self.notify_shared();
+            self.notify_timer(hart);
         }
     }
     #[inline]
     pub fn published_cycles(&self) -> u64 {
         self.published_cycles.load(Ordering::Acquire)
+    }
+
+    /// Only the owner CPU waits here. Register its cycle before rechecking all
+    /// local threads so progress concurrent with registration cannot be missed.
+    pub fn wait_task_access(&self, hart: usize, cycle: u64, ready: impl Fn() -> bool) -> bool {
+        if ready() {
+            return !self.halted.load(Ordering::Acquire);
+        }
+        let waiter = &self.task_access[hart];
+        let mut guard = waiter.lock.lock().unwrap();
+        waiter.deadline.store(cycle, Ordering::SeqCst);
+        while !self.halted.load(Ordering::Acquire) && !ready() {
+            guard = waiter.ready.wait(guard).unwrap();
+        }
+        waiter.deadline.store(u64::MAX, Ordering::SeqCst);
+        !self.halted.load(Ordering::Acquire)
+    }
+
+    /// A timing unit publishes each thread's progress. Wake its owner when the
+    /// thread crosses the cycle the CPU needs for its shared memory access.
+    pub fn notify_task_progress(&self, hart: usize, previous: u64, now: u64) {
+        let target = self.task_access[hart].deadline.load(Ordering::SeqCst);
+        if target != u64::MAX && previous < target && target <= now {
+            self.notify_task_state(hart);
+        }
+    }
+
+    pub fn notify_task_state(&self, hart: usize) {
+        let waiter = &self.task_access[hart];
+        let _guard = waiter.lock.lock().unwrap();
+        waiter.ready.notify_one();
+    }
+
+    /// The group registers its single replay worker before exposing the hart to the runner.
+    pub fn register_timer(&self, hart: usize, thread: std::thread::Thread) {
+        self.progress[hart].timer.set(thread).expect("one replay unit per hart");
+    }
+
+    pub fn notify_timer(&self, hart: usize) {
+        if let Some(timer) = self.progress[hart].timer.get() {
+            timer.unpark();
+        }
+        // A hart parked in WFI follows the other runnable harts' clocks.
+        self.notify_shared();
+    }
+
+    pub fn wait_timer(&self, hart: usize, ready: impl Fn() -> bool) -> bool {
+        let clock = &self.progress[hart];
+        if clock.waiting.load(Ordering::Acquire) {
+            return self.wait_shared(|| ready() || !clock.waiting.load(Ordering::Acquire));
+        }
+        // A running owner advances its own clock. The park token retains a queue
+        // or clock notification arriving between the predicate check and park.
+        while !self.halted.load(Ordering::Acquire) && !clock.waiting.load(Ordering::Acquire) && !ready() {
+            std::thread::park();
+        }
+        !self.halted.load(Ordering::Acquire)
     }
 
     pub fn notify_shared(&self) {
@@ -184,6 +264,9 @@ impl Clint {
     }
 
     pub fn wait_shared(&self, ready: impl Fn() -> bool) -> bool {
+        if ready() {
+            return !self.halted.load(Ordering::Acquire);
+        }
         self.shared_waiters.fetch_add(1, Ordering::AcqRel);
         let mut guard = self.shared_lock.lock().unwrap();
         while !self.halted.load(Ordering::Acquire) && !ready() {
@@ -234,7 +317,12 @@ impl Clint {
     }
     #[inline]
     pub fn cycles(&self) -> u64 {
-        let candidate = if self.halted.load(Ordering::Relaxed) {
+        // With one runnable hart its clock is the global minimum, including before
+        // coordination or after halt. Waiting harts still use the interrupt deadline below.
+        let single = self.progress.as_slice();
+        let candidate = if single.len() == 1 && !single[0].waiting.load(Ordering::Acquire) {
+            single[0].cycles.load(Ordering::Relaxed)
+        } else if self.halted.load(Ordering::Relaxed) {
             self.progress
                 .iter()
                 .map(|p| p.cycles.load(Ordering::Relaxed))
@@ -299,18 +387,26 @@ impl Clint {
         clock.enabled.store(enabled, Ordering::Relaxed);
         clock.waiting.store(waiting, Ordering::Release);
         self.notify_progress(self.published_cycles(), true);
-        self.notify_shared();
+        self.notify_timer(hart);
     }
     pub fn finish(&self, hart: usize) {
         self.progress[hart].finished.store(true, Ordering::Release);
         self.ticks.fetch_max(self.cycles() / TICK_CYCLES, Ordering::SeqCst);
         self.notify_pending();
         self.notify_progress(self.published_cycles(), true);
-        self.notify_shared();
+        self.notify_timer(hart);
     }
     pub fn halt(&self) {
         if !self.halted.swap(true, Ordering::AcqRel) {
             self.notify_shared();
+            for clock in &self.progress {
+                if let Some(t) = clock.timer.get() {
+                    t.unpark();
+                }
+            }
+            for hart in 0..self.task_access.len() {
+                self.notify_task_state(hart);
+            }
             self.notify_progress(self.published_cycles(), true);
             for clock in &self.progress {
                 let _guard = clock.lock.lock().unwrap();
@@ -392,7 +488,7 @@ impl Clint {
 
 #[cfg(test)]
 mod tests {
-    use super::Clint;
+    use super::{Clint, TICK_CYCLES};
 
     #[test]
     fn shared_events_wait_for_a_running_owner() {
@@ -499,6 +595,28 @@ mod tests {
     }
 
     #[test]
+    fn local_tick_crossings_publish_only_global_time_and_keep_ipis_visible() {
+        let clint = Clint::new(3);
+        clint.coordinate(vec![0, 1, 2], true);
+        assert!(clint.store(0x4000, 8, 2));
+        let epoch = clint.events();
+        clint.advance_to(0, 4 * TICK_CYCLES);
+        clint.advance_to(1, 3 * TICK_CYCLES);
+        assert_eq!((clint.time(), clint.events()), (0, epoch));
+        clint.advance_to(2, TICK_CYCLES);
+        assert_eq!((clint.time(), clint.events()), (1, epoch + 1));
+        clint.advance_to(0, 5 * TICK_CYCLES);
+        assert_eq!(clint.events(), epoch + 1);
+        clint.advance_to(2, 2 * TICK_CYCLES);
+        assert_eq!(clint.sample(0), (2, 1 << 7));
+        assert_eq!(clint.events(), epoch + 2);
+        assert!(clint.store(4, 4, 1));
+        clint.advance_to(1, 4 * TICK_CYCLES);
+        assert_eq!(clint.sample(1), (2, 1 << 3));
+        assert_eq!(clint.events(), epoch + 3);
+    }
+
+    #[test]
     fn a_pending_software_interrupt_prevents_a_timer_jump() {
         let clint = Clint::new(1);
         clint.coordinate(vec![0], true);
@@ -558,5 +676,170 @@ mod tests {
         clint.finish(0);
         assert_eq!(clint.cycles(), 13_000);
         assert_eq!(clint.time(), 13);
+    }
+}
+
+#[cfg(test)]
+mod task_access_checks {
+    use super::*;
+    use std::{
+        sync::{mpsc, Barrier},
+        time::Duration,
+    };
+    #[test]
+    fn task_deadline_cannot_miss_progress_or_shutdown() {
+        let clock = Clint::new(2);
+        clock.coordinate(vec![0, 1], true);
+        let progress = AtomicU64::new(0);
+        let barrier = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel();
+            let c = &clock;
+            let p = &progress;
+            let b = &barrier;
+            scope.spawn(move || {
+                for round in 1..=2000 {
+                    b.wait();
+                    if !c.wait_task_access(0, round, || p.load(Ordering::SeqCst) >= round) {
+                        return;
+                    }
+                    tx.send(round).unwrap();
+                }
+            });
+            for round in 1..=2000 {
+                barrier.wait();
+                if round % 2 == 0 {
+                    while clock.task_access[0].deadline.load(Ordering::SeqCst) != round {
+                        std::thread::yield_now();
+                    }
+                }
+                let old = progress.swap(round, Ordering::SeqCst);
+                clock.notify_task_progress(0, old, round);
+                if rx.recv_timeout(Duration::from_secs(2)) != Ok(round) {
+                    clock.halt();
+                    panic!("deadline lost");
+                }
+            }
+        });
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| clock.wait_task_access(0, 10, || false));
+            let b = scope.spawn(|| clock.wait_task_access(1, 20, || false));
+            while clock.task_access[0].deadline.load(Ordering::SeqCst) != 10
+                || clock.task_access[1].deadline.load(Ordering::SeqCst) != 20
+            {
+                std::thread::yield_now();
+            }
+            clock.halt();
+            assert!(!a.join().unwrap() && !b.join().unwrap());
+        });
+    }
+    #[test]
+    fn fault_or_cancellation_releases_its_owner_before_the_deadline() {
+        let clock = Clint::new(2);
+        clock.coordinate(vec![0, 1], true);
+        let blocked = AtomicBool::new(false);
+        let unrelated = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let first = s.spawn(|| clock.wait_task_access(0, 300, || blocked.load(Ordering::Acquire)));
+            let second = s.spawn(|| clock.wait_task_access(1, 300, || unrelated.load(Ordering::Acquire)));
+            while clock.task_access[0].deadline.load(Ordering::SeqCst) != 300
+                || clock.task_access[1].deadline.load(Ordering::SeqCst) != 300
+            {
+                std::thread::yield_now();
+            }
+            blocked.store(true, Ordering::Release);
+            clock.notify_task_state(0);
+            assert!(first.join().unwrap());
+            assert!(!second.is_finished());
+            clock.halt();
+            assert!(!second.join().unwrap());
+        });
+    }
+}
+
+#[cfg(test)]
+mod replay_wait_tests {
+    use super::*;
+    use std::sync::{mpsc, Barrier};
+    use std::time::Duration;
+
+    #[test]
+    fn owner_clock_and_queue_notifications_can_precede_or_follow_parking() {
+        let clint = Clint::new(2);
+        clint.coordinate(vec![0, 1], true);
+        let event = AtomicU64::new(0);
+        let start = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let (send, recv) = mpsc::channel();
+            let clock = &clint;
+            let changes = &event;
+            let barrier = &start;
+            let worker = scope.spawn(move || {
+                barrier.wait();
+                for round in 1..=2000u64 {
+                    barrier.wait();
+                    let ready = || {
+                        if round % 2 == 0 {
+                            clock.shared_time(0) >= round
+                        } else {
+                            changes.load(Ordering::SeqCst) >= round
+                        }
+                    };
+                    while !ready() {
+                        assert!(clock.wait_timer(0, ready));
+                    }
+                    send.send(round).unwrap();
+                }
+                assert!(!clock.wait_timer(0, || false));
+            });
+            clint.register_timer(0, worker.thread().clone());
+            start.wait();
+            for n in 1..=2000u64 {
+                start.wait();
+                if n % 2 == 0 {
+                    clint.advance_to(0, n)
+                } else {
+                    event.store(n, Ordering::SeqCst);
+                    clint.notify_timer(0);
+                }
+                assert_eq!(recv.recv_timeout(Duration::from_secs(3)).unwrap(), n);
+            }
+            clint.halt();
+        });
+    }
+
+    #[test]
+    fn wfi_owner_changes_from_its_local_clock_to_global_progress_and_back() {
+        let clint = Clint::new(2);
+        clint.coordinate(vec![0, 1], true);
+        let start = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel();
+            let clock = &clint;
+            let barrier = &start;
+            let worker = scope.spawn(move || {
+                barrier.wait();
+                while clock.shared_time(0) < 777 {
+                    assert!(clock.wait_timer(0, || clock.shared_time(0) >= 777));
+                }
+                tx.send(()).unwrap();
+                barrier.wait();
+                while clock.shared_time(0) < 1500 {
+                    assert!(clock.wait_timer(0, || clock.shared_time(0) >= 1500));
+                }
+                tx.send(()).unwrap();
+            });
+            clint.register_timer(0, worker.thread().clone());
+            start.wait();
+            clint.set_waiting(0, true, 0);
+            clint.advance_to(1, 777);
+            rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            clint.set_waiting(0, false, 0);
+            start.wait();
+            clint.advance_to(1, 2000);
+            assert!(clint.shared_time(0) < 1500);
+            clint.finish(0);
+            rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        });
     }
 }

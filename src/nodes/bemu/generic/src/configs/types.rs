@@ -48,4 +48,5 @@ pub struct MemConfig {
 #[derive(Clone)]
 pub struct BallDomainConfig {
     pub balls: Vec<BallInstance>,
+    pub(super) instructions: [Option<(usize, usize)>; 128],
 }

@@ -47,11 +47,8 @@ pub enum Event {
 /// A thread's records on their way to the timing unit, and the unit's reply to the last record
 /// it replayed.
 pub struct Records {
-    pub queue: VecDeque<Record>,
-    pushed: u64,
-    replayed: u64,
-    reply: (u64, u64),
-    waiting: bool,
+    pub queue: VecDeque<(Record, bool)>,
+    reply: Option<(u64, u64)>,
 }
 
 pub struct Control {
@@ -69,6 +66,7 @@ pub struct Control {
     resolution: Option<(bool, u64)>,
 }
 pub struct Completion {
+    hart_id: usize,
     pub clint: Arc<crate::clint::Clint>,
     /// The owner CPU waits for a completion (WAIT_COMPLETION) under this lock.
     pub waiting: Mutex<bool>,
@@ -76,26 +74,31 @@ pub struct Completion {
     /// Counts what can let the timing unit go on: a record at the head of a queue, a
     /// resolution, a cancellation, a stop.
     pub events: AtomicU64,
-    asleep: Mutex<bool>,
+    asleep: AtomicBool,
+    sleep_lock: Mutex<()>,
     awake: Condvar,
 }
 
 impl Completion {
     fn wake(&self) {
         self.events.fetch_add(1, Ordering::SeqCst);
-        if std::mem::take(&mut *self.asleep.lock().unwrap()) {
+        if self.asleep.load(Ordering::SeqCst) {
+            let _guard = self.sleep_lock.lock().unwrap();
             self.awake.notify_one();
         }
-        self.clint.notify_shared();
+        self.clint.notify_timer(self.hart_id);
     }
 
     /// The timing unit sleeps until an event follows `events`, its sample of the count.
     pub fn sleep(&self, events: u64) {
-        let mut asleep = self.asleep.lock().unwrap();
+        let mut guard = self.sleep_lock.lock().unwrap();
+        // Publish the wait before checking events, paired with wake's increment
+        // before its asleep check. The mutex covers the transition to sleep.
+        self.asleep.store(true, Ordering::SeqCst);
         while self.events.load(Ordering::SeqCst) == events {
-            *asleep = true;
-            asleep = self.awake.wait(asleep).unwrap();
+            guard = self.awake.wait(guard).unwrap();
         }
+        self.asleep.store(false, Ordering::SeqCst);
     }
 }
 
@@ -104,6 +107,8 @@ pub struct Context {
     pub progress: Arc<AtomicU64>,
     not_done_before: AtomicU64,
     cpu_waiting: AtomicBool,
+    /// Set by the owner from submission up to acknowledgement, including faults and completion.
+    assigned: AtomicBool,
     completion: Arc<Completion>,
     pub thread: usize,
     signature: u64,
@@ -113,6 +118,7 @@ pub struct Context {
     pub ready: Condvar,
     pub cancelled: AtomicBool,
     pub records: Mutex<Records>,
+    pub has_records: AtomicBool,
     replayed: Condvar,
 }
 
@@ -147,9 +153,13 @@ impl Context {
     }
 
     pub fn advance(&self, cycle: u64, completion: u64) {
-        self.progress.store(cycle, Ordering::SeqCst);
-        self.not_done_before.fetch_max(completion, Ordering::SeqCst);
-        self.completion.clint.notify_shared();
+        let previous = self.progress.swap(cycle, Ordering::SeqCst);
+        if completion > self.not_done_before.load(Ordering::Relaxed) {
+            self.not_done_before.fetch_max(completion, Ordering::SeqCst);
+        }
+        self.completion
+            .clint
+            .notify_task_progress(self.completion.hart_id, previous, cycle);
         // Pair the condition and notification so a CPU cannot miss progress
         // between checking the clock and sleeping on the task mutex.
         if self.cpu_waiting.load(Ordering::SeqCst) {
@@ -160,7 +170,7 @@ impl Context {
 
     pub fn block_shared(&self, blocked: bool) {
         self.shared_blocked.store(blocked, Ordering::Release);
-        self.completion.clint.notify_shared();
+        self.completion.clint.notify_task_state(self.completion.hart_id);
     }
 
     /// The task is done at `cycle` with `value`.
@@ -177,19 +187,29 @@ impl Context {
         control.done = true;
         self.ready.notify_all();
         drop(control);
-        self.completion.clint.notify_shared();
+        self.completion.clint.notify_task_state(self.completion.hart_id);
         let _waiting = self.completion.waiting.lock().unwrap();
         self.completion.ready.notify_all();
     }
 
-    /// The record taken from the queue is replayed: `reply` answers a thread that waits for it.
+    /// A producer that found its queue full waits until the timer has taken half of it:
+    /// one wake per half queue, not one per record.
+    pub fn pop_record(&self) -> (Record, bool) {
+        let mut records = self.records.lock().unwrap();
+        let entry = records.queue.pop_front().expect("timing unit selected an empty queue");
+        if records.queue.is_empty() {
+            self.has_records.store(false, Ordering::Release);
+        }
+        if records.queue.len() == RECORDS / 2 {
+            self.replayed.notify_one();
+        }
+        entry
+    }
+
     pub fn replied(&self, reply: (u64, u64)) {
         let mut records = self.records.lock().unwrap();
-        records.replayed += 1;
-        records.reply = reply;
-        if std::mem::take(&mut records.waiting) {
-            self.replayed.notify_all();
-        }
+        records.reply = Some(reply);
+        self.replayed.notify_one();
     }
 }
 pub struct Tasks {
@@ -203,7 +223,7 @@ pub struct Tasks {
     pub failure: Mutex<Option<String>>,
 }
 impl Tasks {
-    pub fn new(threads: &[usize], clint: Arc<crate::clint::Clint>) -> Self {
+    pub fn new(hart_id: usize, threads: &[usize], clint: Arc<crate::clint::Clint>) -> Self {
         for (slot, thread) in threads.iter().enumerate() {
             assert_eq!(
                 configs::thread_local_id(*thread),
@@ -212,11 +232,13 @@ impl Tasks {
             );
         }
         let completion = Arc::new(Completion {
+            hart_id,
             clint,
             waiting: Mutex::new(false),
             ready: Condvar::new(),
             events: AtomicU64::new(0),
-            asleep: Mutex::new(false),
+            asleep: AtomicBool::new(false),
+            sleep_lock: Mutex::new(()),
             awake: Condvar::new(),
         });
         let contexts = threads
@@ -229,6 +251,7 @@ impl Tasks {
                     progress: Arc::new(AtomicU64::new(u64::MAX)),
                     not_done_before: AtomicU64::new(0),
                     cpu_waiting: AtomicBool::new(false),
+                    assigned: AtomicBool::new(false),
                     completion: Arc::clone(&completion),
                     thread: *thread,
                     signature,
@@ -248,12 +271,10 @@ impl Tasks {
                     }),
                     ready: Condvar::new(),
                     cancelled: AtomicBool::new(false),
+                    has_records: AtomicBool::new(false),
                     records: Mutex::new(Records {
                         queue: VecDeque::new(),
-                        pushed: 0,
-                        replayed: 0,
-                        reply: (0, 0),
-                        waiting: false,
+                        reply: None,
                     }),
                     replayed: Condvar::new(),
                 })
@@ -278,32 +299,42 @@ impl Tasks {
 
     /// Thread `index` queues a record for the timing unit; it waits while its queue is full.
     pub fn record(&self, index: usize, record: Record) {
+        self.push(index, record, false);
+    }
+
+    fn push(&self, index: usize, record: Record, synchronous: bool) {
         let context = &self.contexts[index];
         let mut records = context.records.lock().unwrap();
-        while records.queue.len() == RECORDS && !self.stopped.load(Ordering::Acquire) {
-            records.waiting = true;
+        if records.queue.len() == RECORDS {
+            while records.queue.len() > RECORDS / 2 && !self.stopped.load(Ordering::Acquire) {
             records = context.replayed.wait(records).unwrap();
+            }
         }
-        records.queue.push_back(record);
-        records.pushed += 1;
-        // The unit sees the heads of the queues: only a record that becomes one is news.
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        records.queue.push_back((record, synchronous));
         if records.queue.len() == 1 {
+            context.has_records.store(true, Ordering::Release);
             drop(records);
             self.completion.wake();
         }
     }
 
-    /// Thread `index` queues a record and waits until the timing unit has replayed it: the
-    /// unit's reply, or None once the threads stop.
+    /// Each context has a single execution worker. Its synchronous record waits
+    /// for its own reply; posted records never write the reply slot.
     pub fn sync(&self, index: usize, record: Record) -> Option<(u64, u64)> {
-        self.record(index, record);
+        self.push(index, record, true);
         let context = &self.contexts[index];
         let mut records = context.records.lock().unwrap();
-        while records.replayed != records.pushed && !self.stopped.load(Ordering::Acquire) {
-            records.waiting = true;
+        while records.reply.is_none() && !self.stopped.load(Ordering::Acquire) {
             records = context.replayed.wait(records).unwrap();
         }
-        (!self.stopped.load(Ordering::Acquire)).then_some(records.reply)
+        if self.stopped.load(Ordering::Acquire) {
+            None
+        } else {
+            records.reply.take()
+        }
     }
 
     /// What WAIT_COMPLETION sees: the earliest cycle a task is done or stalled at with the
@@ -313,6 +344,9 @@ impl Tasks {
         let mut next = None;
         let mut result = 0;
         for context in &self.contexts {
+            if !context.assigned.load(Ordering::Acquire) {
+                continue;
+            }
             let control = context.control.lock().unwrap();
             if control.active {
                 let progress = context
@@ -353,12 +387,12 @@ impl Tasks {
 
     /// The hart's CPU reaches shared state at `cycle` once every running thread has reached it.
     pub fn shared_access(&self, cycle: u64, clint: &crate::clint::Clint) -> bool {
-        let running = clint.wait_shared(|| {
+        let running = clint.wait_task_access(self.completion.hart_id, cycle, || {
             self.stopped.load(Ordering::Acquire)
                 || self.contexts.iter().all(|context| {
                     context.shared_blocked.load(Ordering::Acquire)
                         || context.cancelled.load(Ordering::Acquire)
-                        || context.progress.load(Ordering::Acquire) >= cycle
+                        || context.progress.load(Ordering::SeqCst) >= cycle
                 })
         });
         running && !self.stopped.load(Ordering::Acquire)
@@ -535,20 +569,24 @@ impl Tasks {
                 context.progress.store(*cycle, Ordering::Release);
                 context.shared_blocked.store(false, Ordering::Release);
                 control.active = true;
+                context.assigned.store(true, Ordering::Release);
                 context.cancelled.store(false, Ordering::Release);
                 control.fields = 0;
                 context.ready.notify_one();
-                clint.notify_shared();
+                clint.notify_timer(self.completion.hart_id);
+                clint.notify_task_state(self.completion.hart_id);
                 0
             }
             3 => {
                 assert!(control.done && !control.active);
                 control.done = false;
+                context.assigned.store(false, Ordering::Release);
                 0
             }
             4 => {
                 assert!(control.active);
                 context.cancelled.store(true, Ordering::Release);
+                self.completion.clint.notify_task_state(self.completion.hart_id);
                 self.completion.wake();
                 context.ready.notify_all();
                 0
@@ -583,6 +621,7 @@ impl Tasks {
         for context in &self.contexts {
             context.cancelled.store(true, Ordering::Release);
         }
+        self.completion.clint.notify_task_state(self.completion.hart_id);
         self.completion.wake();
         // Pair notification with the waiter's mutex to prevent a lost wakeup.
         for context in &self.contexts {

@@ -37,7 +37,7 @@ impl ThreadTimer for Timer {
             Event::Custom {
                 transfer: Some(transfer),
                 ..
-            } if !transfer.ranges.is_empty() => Some(self.timing.ready(self.cycle + record.ant)),
+            } if transfer.uses_ddr() => Some(self.timing.ready(self.cycle + record.ant)),
             Event::Shared => Some(self.cycle + record.ant),
             _ => None,
         }

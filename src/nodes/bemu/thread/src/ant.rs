@@ -3,7 +3,7 @@ use generic::riscv::{
     bus::{Bus, BusError, HartBus, Width},
     input::Inputs,
     mmu::Mmu,
-    registers::{Registers, Step},
+    registers::{AntRegisters, Step},
 };
 use generic::{
     guest::GuestAccess,
@@ -87,7 +87,7 @@ fn legal(instruction: u32) -> bool {
 }
 /// The CPU of a hardware thread, for the task it runs.
 pub(crate) struct Ant {
-    pub(crate) cpu: Registers,
+    pub(crate) cpu: AntRegisters,
 }
 
 impl Ant {
@@ -211,12 +211,12 @@ impl Ant {
                 tls: &mut stores.tls,
                 tss: tasks.tss.as_ref().unwrap(),
             };
-            let mut step = self.cpu.step(&mut bus, &mmu, &Inputs::default(), 0);
+            let mut step = self.cpu.step_ant(&mut bus, &mmu, &Inputs::default(), instruction);
             if let Step::Custom(command) = step {
                 assert_eq!(opcode, 0x7b);
                 let (csrs, privilege) = snapshot;
                 let privilege = if *privilege == generic::riscv::Privilege::Machine
-                    && csrs.satp != generic::riscv::mmu::Satp::Bare
+                    && csrs.satp != generic::riscv::mmu::Satp::BARE
                 {
                     generic::riscv::Privilege::Supervisor
                 } else {

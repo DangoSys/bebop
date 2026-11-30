@@ -150,11 +150,11 @@ use std::ops::{Index, IndexMut, Range, RangeFrom, RangeFull, RangeInclusive, Ran
 
 pub struct PrivateBank {
     bytes: Vec<u8>,
-    initialized: Vec<bool>,
     hash: Option<BankHashCache>,
 }
 
 struct BankHashCache {
+    initialized: Vec<bool>,
     rows: Vec<u32>,
     status: u32,
     dirty: BTreeSet<usize>,
@@ -164,22 +164,12 @@ impl PrivateBank {
     pub fn new(size: usize, hash: bool) -> Self {
         Self {
             bytes: vec![0; size],
-            initialized: vec![true; size],
             hash: hash.then(|| BankHashCache {
+                initialized: vec![true; size],
                 rows: vec![0; size / 16],
                 status: 0,
                 dirty: BTreeSet::new(),
             }),
-        }
-    }
-
-    pub fn enable_hash(&mut self) {
-        if self.hash.is_none() {
-            self.hash = Some(BankHashCache {
-                rows: vec![0; self.bytes.len() / 16],
-                status: 0,
-                dirty: (0..self.bytes.len() / 16).collect(),
-            });
         }
     }
 
@@ -193,7 +183,11 @@ impl PrivateBank {
 
     // A bank assignment defines a new value; unwritten bytes are outside that value.
     pub fn define_value(&mut self) {
-        self.initialized.fill(false);
+        self.hash
+            .as_mut()
+            .expect("a defined bank value requires tracing")
+            .initialized
+            .fill(false);
         self.clear_hash();
     }
 
@@ -201,7 +195,11 @@ impl PrivateBank {
     // the one it replaces only when its write is issued at the ROB head (arch: BankAliasTable,
     // GlobalROB mapping reuse), so a program that reads them reads other data.
     pub fn forget_undefined(&mut self) {
-        for (byte, initialized) in self.bytes.iter_mut().zip(&self.initialized) {
+        for (byte, initialized) in self
+            .bytes
+            .iter_mut()
+            .zip(&self.hash.as_ref().expect("undefined bytes require tracing").initialized)
+        {
             if !initialized {
                 *byte = 0xa5;
             }
@@ -210,27 +208,23 @@ impl PrivateBank {
 
     fn dirty(&mut self, start: usize, end: usize) {
         if let Some(hash) = &mut self.hash {
+            hash.initialized[start..end].fill(true);
             hash.dirty.extend(start / 16..end.div_ceil(16));
         }
     }
 
     pub fn status_hash(&mut self) -> u32 {
-        let dirty = match &mut self.hash {
-            Some(hash) => std::mem::take(&mut hash.dirty),
-            None => panic!("bank hash is not enabled"),
-        };
-        let updates: Vec<_> = dirty
-            .into_iter()
-            .map(|row| {
-                let start = row * 16;
-                let bytes: Vec<_> = (start..start + 16)
-                    .map(|index| if self.initialized[index] { self.bytes[index] } else { 0 })
-                    .collect();
-                (row, bebop_bank_hash::bank_row_hash(row as u32, &bytes))
-            })
-            .collect();
-        let hash = self.hash.as_mut().expect("bank hash is enabled");
-        for (row, value) in updates {
+        let hash = self.hash.as_mut().expect("bank hash is not enabled");
+        for row in std::mem::take(&mut hash.dirty) {
+            let start = row * 16;
+            let bytes: [u8; 16] = std::array::from_fn(|i| {
+                if hash.initialized[start + i] {
+                    self.bytes[start + i]
+                } else {
+                    0
+                }
+            });
+            let value = bebop_bank_hash::bank_row_hash(row as u32, &bytes);
             hash.status = hash.status.wrapping_sub(hash.rows[row]).wrapping_add(value);
             hash.rows[row] = value;
         }
@@ -241,13 +235,17 @@ impl PrivateBank {
         if clear {
             self.bytes.fill(0);
         }
-        self.initialized.fill(clear);
+        if let Some(hash) = &mut self.hash {
+            hash.initialized.fill(clear);
+        }
         self.clear_hash();
     }
 
     pub fn initialize(&mut self, value: u8) {
         self.bytes.fill(value);
-        self.initialized.fill(true);
+        if let Some(hash) = &mut self.hash {
+            hash.initialized.fill(true);
+        }
         self.clear_hash();
         if value != 0 {
             self.dirty(0, self.bytes.len());
@@ -274,7 +272,6 @@ impl Index<usize> for PrivateBank {
 impl IndexMut<usize> for PrivateBank {
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
         self.dirty(index, index + 1);
-        self.initialized[index] = true;
         &mut self.bytes[index]
     }
 }
@@ -294,7 +291,6 @@ macro_rules! impl_range_index {
                 let start = $start(&index, self.bytes.len());
                 let end = $end(&index, self.bytes.len());
                 self.dirty(start, end);
-                self.initialized[index.clone()].fill(true);
                 &mut self.bytes[index]
             }
         }

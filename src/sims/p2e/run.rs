@@ -26,7 +26,6 @@ pub struct P2eRunConfig {
     pub bitstream: PathBuf,
     pub log_dir: PathBuf,
     pub fpga_location: String,
-    pub multi_fpga: bool,
     pub wave: bool,
     pub wave_start: Option<u64>,
     pub diff: Option<DiffConfig>,
@@ -133,7 +132,6 @@ pub fn run(config: P2eRunConfig) -> Result<(), Whatever> {
     log::info!("  Runtime case: {}", case_home.display());
     log::info!("  Log directory: {}", config.log_dir.display());
     log::info!("  UART Log: {}", uart_log_path.display());
-    log::info!("  Multi FPGA: {}", config.multi_fpga);
     log::info!("  Waveform: {}", config.wave);
     log::info!("  Waveform Start Cycle: {}", config.wave_start.unwrap_or(0));
     log::info!("  Bank DiffTest: {}", config.diff.is_some());
@@ -168,7 +166,6 @@ pub fn run(config: P2eRunConfig) -> Result<(), Whatever> {
         &image,
         model.as_ref(),
         &bitstream,
-        config.multi_fpga,
         config.wave,
         config.wave_start.unwrap_or(0),
     )

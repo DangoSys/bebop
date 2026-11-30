@@ -1,33 +1,29 @@
 use generic::timing::{CacheTiming, CpuTiming};
 
-/// Where a result becomes usable.
 #[derive(Clone, Copy)]
-enum Result {
-    None,
-    Integer,
-    Float,
+enum Resource {
+    Pipeline,
+    Data(i16),
+    MulDiv,
+    FloatDivide,
+    InvalidateFetch,
 }
 
 /// What the pipeline needs of an instruction, worked out once from its 4-byte form.
 #[derive(Clone, Copy)]
 struct Shape {
     insn: u32,
-    /// The integer registers it waits for (x0 is always ready) and the floating-point ones (32 is none).
-    x: [u8; 2],
-    f: [u8; 3],
-    rd: u8,
-    /// The offset of its data access from rs1.
-    memory: Option<i32>,
-    muldiv: bool,
-    divide_f: bool,
-    result: Result,
+    /// x0 is always ready, x1..x31 and f0..f31 have scoreboard slots 1..63.
+    sources: [u8; 3],
+    dest: u8,
+    resource: Resource,
     /// The cycles from its retirement to its result.
     latency: u8,
-    /// fence.i and sfence.vma drop the I$.
-    invalidates: bool,
+    short: bool,
 }
 
 impl Shape {
+    #[inline(never)]
     fn new(raw: u32) -> Self {
         let opcode = raw & 127;
         let funct3 = (raw >> 12) & 7;
@@ -46,7 +42,7 @@ impl Shape {
         let float_sources = floating && !integer_source;
         let divide_f = opcode == 0x53 && matches!(funct7 >> 2, 0x03 | 0x0b);
         let muldiv = matches!(opcode, 0x33 | 0x3b) && funct7 == 1;
-        let (result, latency) = if floating && !integer_result || opcode == 0x07 {
+        let (dest, latency) = if floating && !integer_result || opcode == 0x07 {
             let latency = if opcode == 0x07 {
                 2
             } else if divide_f {
@@ -56,7 +52,7 @@ impl Shape {
             } else {
                 4
             };
-            (Result::Float, latency)
+            (32 + rd, latency)
         } else {
             let latency = if muldiv {
                 match (funct3 < 4, opcode == 0x3b) {
@@ -77,42 +73,54 @@ impl Shape {
                 1
             };
             if rd != 0 && !matches!(opcode, 0x23 | 0x27 | 0x63) {
-                (Result::Integer, latency)
+                (rd, latency)
             } else {
-                (Result::None, latency)
+                (0, latency)
             }
         };
+        let invalidates = opcode == 0x0f && funct3 == 1 || opcode == 0x73 && funct7 == 9;
         Self {
             insn: raw,
-            x: [if reads_rs1 { rs1 } else { 0 }, if reads_rs2 { rs2 } else { 0 }],
-            f: [
-                if float_sources { rs1 } else { 32 },
-                if float_sources || opcode == 0x27 { rs2 } else { 32 },
-                if matches!(opcode, 0x43 | 0x47 | 0x4b | 0x4f) {
-                    rs3
+            sources: [
+                if float_sources {
+                    32 + rs1
+                } else if reads_rs1 {
+                    rs1
                 } else {
-                    32
+                    0
+                },
+                if float_sources || opcode == 0x27 {
+                    32 + rs2
+                } else if reads_rs2 {
+                    rs2
+                } else {
+                    0
+                },
+                if matches!(opcode, 0x43 | 0x47 | 0x4b | 0x4f) {
+                    32 + rs3
+                } else {
+                    0
                 },
             ],
-            rd,
-            memory: match opcode {
-                0x03 | 0x07 => Some((raw as i32) >> 20),
-                0x23 | 0x27 => Some((((raw as i32) >> 25) << 5) | ((raw >> 7) & 31) as i32),
-                0x2f => Some(0),
-                _ => None,
+            dest,
+            resource: match opcode {
+                0x03 | 0x07 => Resource::Data(((raw as i32) >> 20) as i16),
+                0x23 | 0x27 => Resource::Data(((((raw as i32) >> 25) << 5) | ((raw >> 7) & 31) as i32) as i16),
+                0x2f => Resource::Data(0),
+                _ if muldiv => Resource::MulDiv,
+                _ if divide_f => Resource::FloatDivide,
+                _ if invalidates => Resource::InvalidateFetch,
+                _ => Resource::Pipeline,
             },
-            muldiv,
-            divide_f,
-            result,
             latency,
-            invalidates: opcode == 0x0f && funct3 == 1 || opcode == 0x73 && funct7 == 9,
+            short: latency == 1 && !invalidates && !matches!(opcode, 0x03 | 0x07 | 0x23 | 0x27 | 0x2f),
         }
     }
 }
 
 /// Rocket's in-order pipeline: an instruction retires a cycle after the previous one unless it
 /// waits on a redirect, an operand, a busy unit or its caches.
-pub struct Rocket {
+pub struct Rocket<C: CacheTiming> {
     next_pc: u64,
     /// The line of the last fetch: it is in the instruction cache, a fetch from it asks nothing.
     line: u64,
@@ -120,34 +128,53 @@ pub struct Rocket {
     /// used by a retiring instruction (each floating-point one's, with one that is always ready),
     /// and the cycle the multiplier/divider is free.
     clock: u64,
-    ready: [u64; 32],
-    ready_f: [u64; 33],
+    ready: [u64; 64],
+    /// Upper bound on outstanding register hazards.
+    latest_ready: u64,
     muldiv_free: u64,
     divide_f_free: u64,
-    /// The shapes of the instructions seen, by a hash of their bits.
-    shapes: Box<[Shape; 1024]>,
-    icache: Box<dyn CacheTiming>,
-    dcache: Box<dyn CacheTiming>,
+    /// The shapes of the instructions seen, by their fetch address.
+    shapes: Box<[Shape]>,
+    icache: C,
+    dcache: C,
 }
 
-impl Rocket {
-    pub fn new(icache: Box<dyn CacheTiming>, dcache: Box<dyn CacheTiming>) -> Self {
+impl<C: CacheTiming> Rocket<C> {
+    #[inline]
+    fn retire_at(&mut self, pc: u64, compressed: bool, cycle: u64) -> u64 {
+        let elapsed = cycle - self.clock;
+        self.clock = cycle;
+        self.next_pc = pc.wrapping_add(if compressed { 2 } else { 4 });
+        elapsed
+    }
+
+    pub fn new(icache: C, dcache: C) -> Self {
         Self {
             next_pc: 0,
             line: u64::MAX,
             clock: 0,
-            ready: [0; 32],
-            ready_f: [0; 33],
+            ready: [0; 64],
+            latest_ready: 0,
             muldiv_free: 0,
             divide_f_free: 0,
-            shapes: Box::new([Shape::new(0); 1024]),
+            shapes: vec![Shape::new(0); 1 << 16].into_boxed_slice(),
             icache,
             dcache,
         }
     }
 }
 
-impl CpuTiming for Rocket {
+impl<C: CacheTiming> CpuTiming for Rocket<C> {
+    // All three operations issue on the integer pipeline. With a warm line and
+    // no older result outstanding, the only extra cycles are the redirect to the read.
+    fn register_poll_period(&self, pc: u64, fallthrough: u64) -> Option<u64> {
+        (self.next_pc == fallthrough && self.line == pc >> 6 && self.latest_ready <= self.clock)
+            .then_some(6 + u64::from(pc & 3 == 2))
+    }
+    fn advance_register_polls(&mut self, cycles: u64) {
+        self.clock += cycles;
+    }
+
     /// Rocket with its L1 I$ and D$: an instruction retires a cycle after the previous one, a
     /// redirect costs 3 more (one more when its target is a 4-byte instruction in the upper
     /// halfword), and an I$ miss refills its line. A load's value is usable 2 cycles after it
@@ -156,13 +183,9 @@ impl CpuTiming for Rocket {
     /// line (by virtual address). An FMA-class result is usable 8 cycles after it retires, a
     /// floating-point divide or square root occupies its unit for 58, other FP results 4.
     /// `operand` is the register rs1 names, before the instruction.
+    #[inline(always)]
     fn instruction(&mut self, pc: u64, instruction: u32, raw: u32, operand: u64) -> u64 {
         let compressed = instruction & 3 != 3;
-        let slot = &mut self.shapes[(raw ^ (raw >> 10) ^ (raw >> 20)) as usize & 1023];
-        if slot.insn != raw {
-            *slot = Shape::new(raw);
-        }
-        let shape = *slot;
         let mut start = self.clock + 1;
         if pc != self.next_pc {
             start += 3 + u64::from(!compressed && pc & 3 == 2);
@@ -171,37 +194,85 @@ impl CpuTiming for Rocket {
             start += self.icache.access(pc);
             self.line = pc >> 6;
         }
-        start = start
-            .max(self.ready[shape.x[0] as usize])
-            .max(self.ready[shape.x[1] as usize])
-            .max(self.ready_f[shape.f[0] as usize])
-            .max(self.ready_f[shape.f[1] as usize])
-            .max(self.ready_f[shape.f[2] as usize]);
-        if shape.divide_f {
-            start = start.max(self.divide_f_free);
+        // Integer loads and stores carry both their operand registers and their data-cache
+        // address in the instruction. Avoid a second PC-indexed lookup for this common path.
+        let opcode = raw & 127;
+        if matches!(opcode, 0x03 | 0x23) {
+            let store = opcode == 0x23;
+            if self.latest_ready > start {
+                start = start.max(self.ready[((raw >> 15) & 31) as usize]);
+                if store {
+                    start = start.max(self.ready[((raw >> 20) & 31) as usize]);
+                }
+            }
+            let offset = if store {
+                ((raw as i32 >> 25) << 5) | ((raw >> 7) & 31) as i32
+            } else {
+                raw as i32 >> 20
+            };
+            start += self.dcache.access(operand.wrapping_add_signed(i64::from(offset)));
+            let dest = ((raw >> 7) & 31) as usize;
+            if !store && dest != 0 {
+                let latency = if (raw >> 12) & 3 < 2 { 3 } else { 2 };
+                let ready = start + latency;
+                self.ready[dest] = ready;
+                self.latest_ready = self.latest_ready.max(ready);
+            }
+            return self.retire_at(pc, compressed, start);
         }
-        if let Some(offset) = shape.memory {
-            start += self.dcache.access(operand.wrapping_add(offset as i64 as u64));
+        let index = (pc as usize >> 1) & (self.shapes.len() - 1);
+        let slot = &mut self.shapes[index];
+        if slot.insn != raw {
+            *slot = Shape::new(raw);
         }
-        if shape.muldiv {
-            start = start.max(self.muldiv_free);
-            self.muldiv_free = start + u64::from(shape.latency);
+        let shape = slot;
+        if shape.short {
+            // A single-cycle integer result is ready for the following instruction.
+            // Only an older outstanding producer can delay the current one.
+            if self.latest_ready > start {
+                start = start
+                    .max(self.ready[usize::from(shape.sources[0] & 63)])
+                    .max(self.ready[usize::from(shape.sources[1] & 63)]);
+                if shape.dest != 0 {
+                    self.ready[usize::from(shape.dest & 63)] = 0;
+                }
+            }
+            return self.retire_at(pc, compressed, start);
         }
-        if shape.divide_f {
-            self.divide_f_free = start + u64::from(shape.latency);
+        let outstanding = self.latest_ready > start;
+        if outstanding {
+            start = start
+                .max(self.ready[usize::from(shape.sources[0] & 63)])
+                .max(self.ready[usize::from(shape.sources[1] & 63)])
+                .max(self.ready[usize::from(shape.sources[2] & 63)]);
         }
-        match shape.result {
-            Result::Float => self.ready_f[shape.rd as usize] = start + u64::from(shape.latency),
-            Result::Integer => self.ready[shape.rd as usize] = start + u64::from(shape.latency),
-            Result::None => {}
+        match shape.resource {
+            Resource::Pipeline => (),
+            Resource::Data(offset) => start += self.dcache.access(operand.wrapping_add_signed(i64::from(offset))),
+            Resource::MulDiv => {
+                start = start.max(self.muldiv_free);
+                self.muldiv_free = start + u64::from(shape.latency);
+            }
+            Resource::FloatDivide => {
+                start = start.max(self.divide_f_free);
+                self.divide_f_free = start + u64::from(shape.latency);
+            }
+            Resource::InvalidateFetch => {
+                self.icache.invalidate();
+                self.line = u64::MAX;
+            }
         }
-        if shape.invalidates {
-            self.icache.invalidate();
-            self.line = u64::MAX;
+        if shape.dest != 0 {
+            let dest = usize::from(shape.dest & 63);
+            if shape.latency > 1 {
+                let ready = start + u64::from(shape.latency);
+                self.ready[dest] = ready;
+                self.latest_ready = self.latest_ready.max(ready);
+            } else if outstanding {
+                // An ordinary single-cycle result also supersedes an older long-latency write.
+                self.ready[dest] = 0;
+            }
         }
-        let cycles = start - self.clock;
-        self.clock = start;
-        self.next_pc = pc.wrapping_add(if compressed { 2 } else { 4 });
-        cycles
+        self.retire_at(pc, compressed, start)
     }
 }

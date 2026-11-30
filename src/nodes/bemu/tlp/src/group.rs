@@ -106,6 +106,10 @@ impl ThreadGroup {
                 }
             })
             .map_err(|e| e.to_string())?;
+        group
+            .link
+            .clint
+            .register_timer(group.link.hart_id, thread.thread().clone());
         group.threads.push(thread);
         Ok(group)
     }

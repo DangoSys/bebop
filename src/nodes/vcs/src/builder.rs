@@ -103,10 +103,14 @@ impl Builder {
                 "BBSimVcsHarness",
                 "-debug_access+all",
                 "-hsopt=off",
-                // Registers and memories without reset start random, as
-                // Verilator's --x-initial, instead of X.
-                "+define+RANDOMIZE_REG_INIT",
-                "+define+RANDOMIZE_MEM_INIT",
+                // Registers and memories of every source, native blocks too,
+                // start from the value simv picks with +vcs+initreg+<value>
+                // instead of X.
+                "+vcs+initreg+random",
+                // Assertions hold while the harness resets: before the
+                // first edge, the reset registers inside are random too.
+                "+define+STOP_COND=!BBSimVcsHarness.reset",
+                "+define+ASSERT_VERBOSE_COND=!BBSimVcsHarness.reset",
             ])
             .arg("-j")
             .arg(self.jobs.to_string())

@@ -82,6 +82,40 @@ impl Engine {
             {
                 return Err(illegal);
             }
+            if !slide && kind != 0 {
+                let start = vector.vstart;
+                let end = vector.vl;
+                if start >= end {
+                    return Ok(());
+                }
+                // A scalar index selects one value for every lane. Capture it before
+                // writing the destination, including when it aliases the source.
+                let index = if kind == 3 { vs1 as u64 } else { self.x[vs1] };
+                let value = if index < vector.vlmax() as u64 {
+                    vector.read(vs2, index as usize, bits)
+                } else {
+                    0
+                };
+                if masked {
+                    for lane in start..end {
+                        if self.vector.mask(0, lane) {
+                            self.vector.write(vd, lane, bits, value);
+                        }
+                    }
+                } else {
+                    let base = vd * vector.vlen / 8;
+                    let bytes = bits / 8;
+                    let dest = &mut self.vector.registers[base + start * bytes..base + end * bytes];
+                    match bits {
+                        8 => dest.fill(value as u8),
+                        16 => dest.as_chunks_mut::<2>().0.fill((value as u16).to_le_bytes()),
+                        32 => dest.as_chunks_mut::<4>().0.fill((value as u32).to_le_bytes()),
+                        64 => dest.as_chunks_mut::<8>().0.fill(value.to_le_bytes()),
+                        _ => unreachable!(),
+                    }
+                }
+                return Ok(());
+            }
             // Snapshot operands before writing any destination element.
             let values = (vector.vstart..vector.vl)
                 .map(|index| {
@@ -255,7 +289,42 @@ impl Engine {
         } else {
             self.x[vs1]
         };
-        for index in vector.vstart..vector.vl {
+        let start = vector.vstart;
+        let end = vector.vl;
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+        let start = if merge && bits == 32 && start % 8 == 0 {
+            let mut start = start;
+            use std::arch::x86_64::*;
+            let row = vector.vlen / 8;
+            while end.saturating_sub(start) >= 16 {
+                let rf = &mut self.vector.registers;
+                let selected = if masked {
+                    u16::from_le_bytes(rf[start / 8..start / 8 + 2].try_into().unwrap())
+                } else {
+                    u16::MAX
+                };
+                let dest = vd * row + start * 4;
+                let left = vs2 * row + start * 4;
+                let right = vs1 * row + start * 4;
+                // The equal-width groups are aligned and either identical or disjoint.
+                // SAFETY: both unaligned loads and the store use checked 64-byte slices.
+                unsafe {
+                    let a = _mm512_loadu_si512(rf[left..left + 64].as_ptr().cast());
+                    let b = if vector_operand {
+                        _mm512_loadu_si512(rf[right..right + 64].as_ptr().cast())
+                    } else {
+                        _mm512_set1_epi32(scalar as i32)
+                    };
+                    let merged = _mm512_mask_blend_epi32(selected, a, b);
+                    _mm512_storeu_si512(rf[dest..dest + 64].as_mut_ptr().cast(), merged);
+                }
+                start += 16;
+            }
+            start
+        } else {
+            start
+        };
+        for index in start..end {
             let vector = &mut self.vector;
             let selected = !masked || vector.mask(0, index);
             if masked && !selected && !merge {

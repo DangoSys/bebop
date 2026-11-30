@@ -1,6 +1,39 @@
 use super::super::{Engine, Fault, Memory};
 
 impl Engine {
+    fn copy_unit_stride(
+        &mut self,
+        memory: &mut impl Memory,
+        base: u64,
+        register: usize,
+        element_bytes: usize,
+        end: usize,
+        store: bool,
+    ) -> bool {
+        let start = self.vector.vstart;
+        if start >= end {
+            self.vector.vstart = 0;
+            return true;
+        }
+        let address = base.wrapping_add((start * element_bytes) as u64);
+        let bytes = (end - start) * element_bytes;
+        let offset = register * (self.vector.vlen / 8) + start * element_bytes;
+        let vector = &mut self.vector.registers[offset..offset + bytes];
+        if store {
+            let Some(dest) = memory.write_span(address, bytes) else {
+                return false;
+            };
+            dest.copy_from_slice(vector);
+        } else {
+            let Some(src) = memory.read_span(address, bytes) else {
+                return false;
+            };
+            vector.copy_from_slice(src);
+        }
+        self.vector.vstart = 0;
+        true
+    }
+
     pub fn vector_memory(&mut self, memory: &mut impl Memory) -> Result<(), Fault> {
         let insn = self.instruction;
         let illegal = self.illegal();
@@ -32,6 +65,9 @@ impl Engine {
                 return Err(illegal);
             }
             let count = fields * self.vector.vlen / bits;
+            if self.copy_unit_stride(memory, base, register, bits / 8, count, store) {
+                return Ok(());
+            }
             for index in self.vector.vstart..count {
                 let address = base.wrapping_add((index * bits / 8) as u64);
                 let result = if store {
@@ -66,8 +102,37 @@ impl Engine {
         {
             return Err(illegal);
         }
+        if mode == 0 && !masked && self.copy_unit_stride(memory, base, register, bits / 8, self.vector.vl, store) {
+            return Ok(());
+        }
         let element_bits = if matches!(mode, 1 | 3) { self.vector.sew() } else { bits };
-        for index in self.vector.vstart..self.vector.vl {
+        let mut first = self.vector.vstart;
+        if mode == 3 && store && !masked && bits == 64 && element_bits == 32 {
+            let regs = &self.vector.registers;
+            let row = self.vector.vlen / 8;
+            while self.vector.vl.saturating_sub(first) >= 4 {
+                // Ordered scatter can copy four adjacent words together when memory
+                // grants the entire span. Otherwise resume at its first uncommitted lane.
+                let index_offset = rs2 * row + first * 8;
+                let indices = regs[index_offset..index_offset + 32].as_chunks::<8>().0;
+                let offset = u64::from_le_bytes(indices[0]);
+                let address = base.wrapping_add(offset);
+                if u64::from_le_bytes(indices[1]) != offset.wrapping_add(4)
+                    || u64::from_le_bytes(indices[2]) != offset.wrapping_add(8)
+                    || u64::from_le_bytes(indices[3]) != offset.wrapping_add(12)
+                    || address.checked_add(15).is_none()
+                {
+                    break;
+                }
+                let Some(dest) = memory.write_span(address, 16) else {
+                    break;
+                };
+                let data_offset = register * row + first * 4;
+                dest.copy_from_slice(&regs[data_offset..data_offset + 16]);
+                first += 4;
+            }
+        }
+        for index in first..self.vector.vl {
             if masked && !self.vector.mask(0, index) {
                 continue;
             }

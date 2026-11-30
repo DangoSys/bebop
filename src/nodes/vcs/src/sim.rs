@@ -15,6 +15,8 @@ impl Simulator {
         command
             .current_dir(log_dir)
             .env_remove("LD_LIBRARY_PATH")
+            // Zero initial state, as Verilator's --x-initial fast.
+            .arg("+vcs+initreg+0")
             .arg("+permissive")
             .arg(format!("+elf={}", elf.canonicalize()?.display()))
             .arg("+batch")

@@ -162,7 +162,7 @@ impl RunWorkloadStep {
         if case != output.as_path() {
             return Err("bitstream must belong to the cold-load output case".into());
         }
-        crate::runner::generate_main_tcl(&self.fpga_location, &image, None, &bitstream, false, false, 0)
+        crate::runner::generate_main_tcl(&self.fpga_location, &image, None, &bitstream, false, 0)
     }
 
     fn find_sourceme(&self) -> Result<PathBuf, String> {

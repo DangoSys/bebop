@@ -12,10 +12,21 @@ struct Banks<'a, 'b> {
     /// The bytes of a bank row and the last private virtual bank, for every access of the run.
     line_bytes: usize,
     private: usize,
+    last_group: Option<(u32, u32, usize)>,
 }
 
 impl Banks<'_, '_> {
-    fn location(&self, address: u64) -> Result<(usize, usize, usize), operators::MemoryError> {
+    fn read_into(&mut self, address: u64, value: &mut [u8]) -> Result<(), operators::MemoryError> {
+        let mut done = 0;
+        while done < value.len() {
+            let (bank, offset, available) = self.location(address + done as u64)?;
+            let length = available.min(value.len() - done);
+            value[done..done + length].copy_from_slice(&self.ctx.banks[bank][offset..offset + length]);
+            done += length;
+        }
+        Ok(())
+    }
+    fn location(&mut self, address: u64) -> Result<(usize, usize, usize), operators::MemoryError> {
         let bank = u32::try_from(address >> 32).map_err(|_| operators::MemoryError)?;
         let offset = (address & 0xffff_ffff) as usize;
         if bank as usize > self.private {
@@ -27,39 +38,60 @@ impl Banks<'_, '_> {
         }
         let columns = config.cols as usize;
         let line_bytes = self.line_bytes;
-        let line = offset / line_bytes;
-        let column_offset = offset - line * line_bytes;
-        let (group, row) = if columns == 1 {
-            (0, line)
+        let (group, physical_offset, contiguous) = if columns == 1 {
+            (0, offset, usize::MAX)
         } else {
-            (line % columns, line / columns)
+            let line = offset / line_bytes;
+            let within = offset % line_bytes;
+            (
+                (line % columns) as u32,
+                (line / columns) * line_bytes + within,
+                line_bytes - within,
+            )
         };
-        let physical = self
-            .ctx
-            .bank_map
-            .resolve_group(bank, group as u32)
-            .ok_or(operators::MemoryError)?;
-        let physical_offset = row * line_bytes + column_offset;
-        if physical_offset >= self.ctx.banks[physical].len() {
+        let physical = match self.last_group {
+            Some((v, g, p)) if (v, g) == (bank, group) => p,
+            _ => {
+                let p = self
+                    .ctx
+                    .bank_map
+                    .resolve_group(bank, group)
+                    .ok_or(operators::MemoryError)?;
+                self.last_group = Some((bank, group, p));
+                p
+            }
+        };
+        let len = self.ctx.banks[physical].len();
+        if physical_offset >= len {
             return Err(operators::MemoryError);
         }
-        Ok((physical, physical_offset, line_bytes - column_offset))
+        Ok((physical, physical_offset, contiguous.min(len - physical_offset)))
     }
 }
 
 impl operators::Memory for Banks<'_, '_> {
+    fn read_span(&mut self, address: u64, bytes: usize) -> Option<&[u8]> {
+        if bytes as u64 > (1u64 << 32) - (address & 0xffff_ffff) {
+            return None;
+        }
+        let (bank, at, contiguous) = self.location(address).ok()?;
+        (bytes <= contiguous).then(|| &self.ctx.banks[bank][at..at + bytes])
+    }
+    fn write_span(&mut self, address: u64, bytes: usize) -> Option<&mut [u8]> {
+        if address >> 32 < self.read_groups {
+            return None;
+        }
+        if bytes as u64 > (1u64 << 32) - (address & 0xffff_ffff) {
+            return None;
+        }
+        let (bank, at, contiguous) = self.location(address).ok()?;
+        (bytes <= contiguous).then(|| &mut self.ctx.banks[bank][at..at + bytes])
+    }
     fn read(&mut self, address: u64, bytes: usize) -> Result<u64, operators::MemoryError> {
         let mut value = [0; 8];
-        let mut done = 0;
-        while done < bytes {
-            let (bank, offset, available) = self.location(address + done as u64)?;
-            let length = available.min(bytes - done);
-            value[done..done + length].copy_from_slice(&self.ctx.banks[bank][offset..offset + length]);
-            done += length;
-        }
+        self.read_into(address, &mut value[..bytes])?;
         Ok(u64::from_le_bytes(value))
     }
-
     fn write(&mut self, address: u64, bytes: usize, value: u64) -> Result<(), operators::MemoryError> {
         if address >> 32 < self.read_groups {
             return Err(operators::MemoryError);
@@ -89,9 +121,10 @@ impl operators::Memory for Banks<'_, '_> {
         // old-destination read (wr_read_bank is 0).
         let rs1 = rs1 & !(1 << 29) | (1 << 63);
         let parent = self.ctx.ball_id.replace(id);
+        self.last_group = None;
         let balls = self.ctx.balls;
-        let duration = (balls.cycles)(&class, funct7, rs1, rs2, self.ctx);
-        let result = (balls.execute)(&class, funct7, rs1, rs2, self.ctx);
+        let duration = (balls.cycles)(class, funct7, rs1, rs2, self.ctx);
+        let result = (balls.execute)(class, funct7, rs1, rs2, self.ctx);
         self.ctx.ball_id = parent;
         Ok((result, duration))
     }
@@ -169,16 +202,16 @@ impl Instruction for RunOperator {
         assert!(read_cfg.allocated && write_cfg.allocated);
         let total = (read_cfg.cols + write_cfg.cols) as usize;
         assert!(total <= ctx.cfgs.len());
-        let read_only = (0..read_cfg.cols)
-            .map(|group| ctx.bank_map.resolve_group(read as u32, group as u32).unwrap())
-            .collect();
-        let parent_read_only = std::mem::replace(&mut ctx.banks.read_only, read_only);
+        let mut read_only = std::collections::BTreeSet::new();
         let mut local = BankMap::new(ctx.bank_map.slots.len());
         let mut configs = vec![BankConfig::default(); ctx.cfgs.len()];
         let mut next = 0;
         for (parent, config) in [(read, read_cfg), (write, write_cfg)] {
             for group in 0..config.cols {
                 let physical = ctx.bank_map.resolve_group(parent as u32, group as u32).unwrap();
+                if parent == read {
+                    read_only.insert(physical);
+                }
                 local.bind_group(physical, next as u32, 0);
                 configs[next] = BankConfig {
                     allocated: true,
@@ -189,44 +222,38 @@ impl Instruction for RunOperator {
             }
         }
         let parent_map = std::mem::replace(ctx.bank_map, local);
-        let parent_configs = ctx.cfgs.to_vec();
-        ctx.cfgs.copy_from_slice(&configs);
+        let parent_read_only = std::mem::replace(&mut ctx.banks.read_only, read_only);
+        ctx.cfgs.swap_with_slice(&mut configs);
         let descriptor = (read_cfg.cols << 32) | xs2;
         assert!(xs2 <= u32::MAX as u64);
-        let mut words = [0u64; 12];
-        for (index, word) in words.iter_mut().enumerate() {
-            *word = operators::Memory::read(
-                &mut Banks {
-                    ctx,
-                    read_groups: read_cfg.cols,
-                    line_bytes: generic::configs::bank_row_bytes(),
-                    private: generic::configs::max_private_vbank(),
-                },
-                descriptor + index as u64 * 8,
-                8,
-            )
+        let mut engine = ctx.operator.take().expect("thread has no RVV IP");
+        let mut banks = Banks {
+            ctx,
+            read_groups: read_cfg.cols,
+            line_bytes: generic::configs::bank_row_bytes(),
+            private: generic::configs::max_private_vbank(),
+            last_group: None,
+        };
+        let mut descriptor_bytes = [0; 12 * 8];
+        banks
+            .read_into(descriptor, &mut descriptor_bytes)
             .expect("RVV launch descriptor must be in write group zero");
-        }
+        let words: [u64; 12] =
+            std::array::from_fn(|i| u64::from_le_bytes(descriptor_bytes[i * 8..(i + 1) * 8].try_into().unwrap()));
         assert!(words[11] == 0);
         let args: [u64; 8] = words[3..11].try_into().unwrap();
-        let mut engine = ctx.operator.take().expect("thread has no RVV IP");
         let result = engine.run(
             program - base,
             u32::try_from(words[0]).unwrap(),
             u32::try_from(words[1]).unwrap(),
             args,
             words[2],
-            &mut Banks {
-                ctx,
-                read_groups: read_cfg.cols,
-                line_bytes: generic::configs::bank_row_bytes(),
-                private: generic::configs::max_private_vbank(),
-            },
+            &mut banks,
         );
         *ctx.operator = Some(engine);
         ctx.banks.read_only = parent_read_only;
         *ctx.bank_map = parent_map;
-        ctx.cfgs.copy_from_slice(&parent_configs);
+        ctx.cfgs.swap_with_slice(&mut configs);
         result.unwrap_or_else(|fault| panic!("RVV operator fault: {fault:?}"));
         write
     }

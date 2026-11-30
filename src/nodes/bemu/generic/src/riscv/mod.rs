@@ -4,10 +4,10 @@
 mod bitmanip;
 pub mod bus;
 mod compressed;
-mod decoded;
+pub(crate) mod decoded;
 pub use compressed::decode as expand_compressed;
 pub mod csr;
-mod float;
+pub(crate) mod float;
 pub mod input;
 #[cfg(test)]
 mod interlock_tests;

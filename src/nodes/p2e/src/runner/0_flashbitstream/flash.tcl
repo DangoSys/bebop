@@ -16,15 +16,22 @@ proc flash_bitstream {fpga_location design_fpga {multi_fpga 0}} {
 
     # Connect to hardware server
     if {$multi_fpga} {
-        set board [lindex [split $fpga_location .] 0]
-        set design_boards {}
+        # hw_server takes one target per case FPGA, in case order (0.A, 0.B,
+        # ..., 1.A, ...). Case board b runs on board <location board> + b, at
+        # the same FPGA slot; boards with the same cabling keep the design's
+        # inter-FPGA links.
+        if {![regexp {^([0-9]+)\.A$} $fpga_location -> board]} {
+            error "a multi-FPGA case starts at FPGA A of a board, got $fpga_location"
+        }
+        set parts {}
         foreach part [glob -types d fpgaCompDir/part_b*_f*] {
-            regexp {^part_b([0-9]+)_f[0-9]+$} [file tail $part] -> design_board
-            lappend design_boards $design_board
+            regexp {^part_b([0-9]+)_f([0-9]+)$} [file tail $part] -> design_board design_fpga_index
+            lappend parts [list $design_board $design_fpga_index]
         }
         set locations {}
-        foreach design_board [lsort -integer -unique $design_boards] {
-            lappend locations "$design_board-[expr {$board + $design_board}]"
+        foreach part [lsort -integer -index 0 [lsort -integer -index 1 $parts]] {
+            lassign $part design_board design_fpga_index
+            lappend locations "[expr {$board + $design_board}].[format %c [expr {[scan A %c] + $design_fpga_index}]]"
         }
         hw_server . -location [join $locations ,]
     } else {

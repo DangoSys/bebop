@@ -11,7 +11,8 @@ mod cpu;
 mod model;
 mod timing;
 
-pub use timing::Sequential;
+pub use input::Inputs;
+pub use timing::{HartPipeline, Sequential};
 
 pub use cpu::Cpu;
 pub use model::HartModel;

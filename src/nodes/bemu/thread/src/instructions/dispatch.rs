@@ -20,7 +20,7 @@ macro_rules! register_instructions {
                 _ => {
                     let ball_class = generic::configs::ball_domain::ball_class_for_funct(funct)
                         .unwrap_or_else(|| panic!("funct7 {funct} is not declared in BEMU ballISA TOML"));
-                    Some((ctx.balls.execute)(&ball_class, funct, xs1, xs2, ctx))
+                    Some((ctx.balls.execute)(ball_class, funct, xs1, xs2, ctx))
                 },
             }
         }
@@ -36,7 +36,7 @@ macro_rules! register_instructions {
                 _ => {
                     let ball_class = generic::configs::ball_domain::ball_class_for_funct(funct)
                         .unwrap_or_else(|| panic!("funct7 {funct} is not declared in BEMU ballISA TOML"));
-                    (ctx.balls.cycles)(&ball_class, funct, xs1, xs2, ctx)
+                    (ctx.balls.cycles)(ball_class, funct, xs1, xs2, ctx)
                 },
             }
         }

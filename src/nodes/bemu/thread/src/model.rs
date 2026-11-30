@@ -9,6 +9,7 @@ use std::{
 pub struct ThreadModel {
     pub(crate) stores: Arc<Mutex<Stores>>,
     pub(crate) acc: Accelerator,
+    pub(crate) ant: super::ant::Ant,
 }
 
 impl ThreadModel {
@@ -26,6 +27,9 @@ impl ThreadModel {
         let endpoint = generic::configs::Endpoint::Thread(context.thread);
         Ok(Self {
             stores: Arc::clone(&context.stores),
+            ant: super::ant::Ant {
+                cpu: generic::riscv::registers::Registers::for_ant(),
+            },
             acc: Accelerator::new(log_dir, trace, profile, endpoint.execution_id(), balls)?,
         })
     }

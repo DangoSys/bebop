@@ -34,6 +34,24 @@ impl Instruction for Mvin {
         let groups = cols.max(1) as usize;
         let geometry = crate::instructions::decode::DmaRows::decode(xs1, xs2, groups as u64);
 
+        let transfer_rows = depth * geometry.groups;
+        if geometry.groups > 1
+            && stride == 1
+            && !generic::trace::mtrace_enabled()
+            && ctx.memory.contiguous_ddr_rows(mem_addr, transfer_rows, false) == transfer_rows
+        {
+            let mut bytes = vec![0; transfer_rows as usize * 16];
+            ctx.memory.read_buffer(mem_addr, &mut bytes);
+            for group in 0..groups {
+                let p = pbank_group(ctx, bank_id, group as u64);
+                let dst = &mut ctx.banks[p][..depth as usize * 16];
+                for (src, dest) in bytes.chunks_exact(groups * 16).zip(dst.chunks_exact_mut(16)) {
+                    dest.copy_from_slice(&src[group * 16..group * 16 + 16]);
+                }
+            }
+            ctx.config_mut(bank_id).valid_rows = depth;
+            return 0;
+        }
         if geometry.groups > 1 {
             for row in 0..depth as usize {
                 for group in 0..groups {

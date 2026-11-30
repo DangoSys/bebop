@@ -1,4 +1,39 @@
+use super::input::Inputs;
+use generic::hlink::Port;
+use generic::riscv::{
+    mmu::Mmu,
+    registers::{CustomInstruction, Pace, Registers, Step},
+};
 use generic::timing::CpuTiming;
+
+/// Select the hart pipeline once per instruction run, so the CPU can inline its per-instruction timing.
+pub trait HartPipeline: CpuTiming {
+    fn run(
+        &mut self,
+        registers: &mut Registers,
+        bus: &mut Port<'_>,
+        mmu: &mut Mmu,
+        inputs: &Inputs<'_>,
+        cycles: u64,
+        pace: &mut Pace<'_>,
+        read_register0: &mut dyn FnMut(CustomInstruction, u64) -> Option<(u64, u64)>,
+    ) -> Step;
+}
+
+impl<T: CpuTiming> HartPipeline for T {
+    fn run(
+        &mut self,
+        registers: &mut Registers,
+        bus: &mut Port<'_>,
+        mmu: &mut Mmu,
+        inputs: &Inputs<'_>,
+        cycles: u64,
+        pace: &mut Pace<'_>,
+        read_register0: &mut dyn FnMut(CustomInstruction, u64) -> Option<(u64, u64)>,
+    ) -> Step {
+        registers.run(bus, mmu, inputs, self, cycles, pace, read_register0)
+    }
+}
 
 /// The base CPU, without instruction-level or memory-level parallelism: one instruction at a time,
 /// each fetched, read, executed and retired before the next, its memory access through the hart's

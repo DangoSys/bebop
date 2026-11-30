@@ -1,4 +1,9 @@
 pub trait Environment {
+    /// True for an unobserved hart whose interrupt inputs cannot change
+    /// independently of its own execution before the scheduler horizon.
+    fn allow_native_blocks(&self) -> bool {
+        false
+    }
     fn time(&self) -> u64;
     fn interrupts(&self) -> u64;
     /// A count that moves whenever the time or the interrupts may have changed.

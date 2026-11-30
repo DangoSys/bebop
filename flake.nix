@@ -13,6 +13,7 @@
           (import ./scripts/nix/overlay.nix)
         ];
         pkgs = import nixpkgs { inherit system overlays; };
+        bemuHostInputs = pkgs.lib.optional (system == "x86_64-linux") pkgs.mimalloc;
         bemuInstall = pkgs.writeShellScript "bebop-install" ''
           set -eu
           exec nix develop .#bemu -c python3 "$PWD/scripts/install.py"
@@ -37,7 +38,7 @@
             pkgs.protobuf pkgs.dtc
             (pkgs.python3.withPackages (python: [ python.protobuf ]))
           ];
-          buildInputs = [ pkgs.SDL2 ];
+          buildInputs = [ pkgs.SDL2 ] ++ bemuHostInputs;
           shellHook = ''
             export PATH="$PWD/bin:$PATH"
           '';
@@ -71,7 +72,7 @@
 
             # P2E waveform tools
             pkgs.p2e.gtkwave
-          ] ++ pkgs.riscv.buildInputs ++ pkgs.bemu.buildInputs;
+          ] ++ pkgs.riscv.buildInputs ++ pkgs.bemu.buildInputs ++ bemuHostInputs;
 
           shellHook = ''
             export CC="${pkgs.base.clang}/bin/clang"

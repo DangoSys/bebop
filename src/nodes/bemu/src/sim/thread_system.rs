@@ -167,7 +167,7 @@ pub fn run(args: Args) -> Result<(), String> {
             },
         )),
         thread_memory: OnceLock::new(),
-        tasks: Tasks::new(&[0], Arc::clone(&clint)),
+        tasks: Tasks::new(0, &[0], Arc::clone(&clint)),
     });
     assert!(link
         .thread_memory
